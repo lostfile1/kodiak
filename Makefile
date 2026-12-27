@@ -13,17 +13,10 @@ client:
 dockapp:
 	$(MAKE) -C dockapp
 
-# needs a kodiakd running on 127.0.0.1:10700 with an "admin" account;
-# put its password in KTEST_PASSWORD
-test:
-	$(CC) -O2 -Wall tests/ktest.c client/knet.c -o tests/ktest -lssl -lcrypto -lpthread
-	./tests/ktest 127.0.0.1 10700
-
-# hammers a server with random and malformed requests; use a scratch
-# server, because it logs in as admin and may create or delete things
-fuzz:
-	$(CC) -O2 -Wall tests/kfuzz.c client/knet.c -o tests/kfuzz -lssl -lcrypto -lpthread
-	./tests/kfuzz 127.0.0.1 10700
+# starts its own scratch server and tracker, runs the end-to-end test and
+# the fuzz test against them, and cleans up afterwards
+test: server
+	./tests/run.sh
 
 install: all
 	install -Dm755 server/target/release/kodiakd $(DESTDIR)$(PREFIX)/bin/kodiakd
@@ -36,4 +29,4 @@ clean:
 	$(MAKE) -C dockapp clean
 	rm -f tests/ktest tests/kfuzz
 
-.PHONY: all server client dockapp test fuzz install clean
+.PHONY: all server client dockapp test install clean

@@ -238,6 +238,128 @@ int main(int argc, char **argv)
         conn_close(t);
     }
 
+    /* chat history, room passwords and topics */
+    msg_begin(&b, T_CHAT_HISTORY, 80);
+    CHECK(!call(g, &b, 80, &st2, &m2) && msg_get(&m2, F_LINE, NULL), "main chat history is kept");
+    msg_begin(&b, T_ROOM_CREATE, 81); msg_str(&b, F_NAME, "Secret"); msg_str(&b, F_PASSWORD, "open-sesame");
+    CHECK(!call(a, &b, 81, &st, &m) && msg_get_u32(&m, F_ROOM_ID, &v), "create a private room");
+    rid = v;
+    msg_begin(&b, T_ROOM_LIST, 82); call(g, &b, 82, &st2, &m2);
+    { size_t l; const uint8_t *d = msg_get(&m2, F_ROOM, &l); CHECK(d && l > 8 && (rd32(d + 4) & FLAG_TOP), "room list marks it as private"); }
+    msg_begin(&b, T_ROOM_JOIN, 83); msg_u32(&b, F_ROOM_ID, rid);
+    CHECK(!call(g, &b, 83, &st2, &m2) && m2.type == T_ERROR, "no entry without the password");
+    msg_begin(&b, T_ROOM_JOIN, 84); msg_u32(&b, F_ROOM_ID, rid); msg_str(&b, F_PASSWORD, "open-sesame");
+    CHECK(!call(g, &b, 84, &st2, &m2) && m2.type == (T_ROOM_JOIN | T_OK), "entry with the password");
+    msg_begin(&b, T_ROOM_TOPIC, 85); msg_u32(&b, F_ROOM_ID, rid); msg_str(&b, F_TEXT, "plans");
+    CHECK(!call(a, &b, 85, &st, &m) && m.type == (T_ROOM_TOPIC | T_OK) && !wait_event(g, E_ROOM_TOPIC, &st2, &m2), "room topic reaches members");
+
+    /* voice: relayed to the other members, never answered */
+    msg_begin(&b, T_VOICE, 0); msg_u32(&b, F_ROOM_ID, rid); msg_put(&b, F_AUDIO, "\x01\x02\x03\x04", 4); msg_end(&b); conn_send(a, &b);
+    { size_t l = 0; const uint8_t *d;
+      CHECK(!wait_event(g, E_VOICE, &st2, &m2) && (d = msg_get(&m2, F_AUDIO, &l)) && l == 4 && !memcmp(d, "\x01\x02\x03\x04", 4), "voice frame is relayed to the room"); }
+    msg_begin(&b, T_ROOM_LEAVE, 86); msg_u32(&b, F_ROOM_ID, rid); call(g, &b, 86, &st2, &m2);
+    msg_begin(&b, T_ROOM_LEAVE, 87); msg_u32(&b, F_ROOM_ID, rid); call(a, &b, 87, &st, &m);
+
+    /* file search, descriptions */
+    msg_begin(&b, T_FILE_MKDIR, 90); msg_str(&b, F_PATH, "Findme Folder"); call(a, &b, 90, &st, &m);
+    msg_begin(&b, T_FILE_SEARCH, 91); msg_str(&b, F_TEXT, "findme");
+    CHECK(!call(g, &b, 91, &st2, &m2) && msg_get(&m2, F_ENTRY, NULL), "file search finds a folder by part of its name");
+    msg_begin(&b, T_FILE_COMMENT, 92); msg_str(&b, F_PATH, "Findme Folder"); msg_str(&b, F_TEXT, "test notes");
+    CHECK(!call(a, &b, 92, &st, &m) && m.type == (T_FILE_COMMENT | T_OK), "describe a folder");
+    msg_begin(&b, T_FILE_INFO, 93); msg_str(&b, F_PATH, "Findme Folder");
+    t = NULL; CHECK(!call(g, &b, 93, &st2, &m2) && (t = msg_dup_str(&m2, F_TEXT)) && !strcmp(t, "test notes"), "others can read the description"); free(t);
+    msg_begin(&b, T_FILE_COMMENT, 94); msg_str(&b, F_PATH, "Findme Folder"); msg_str(&b, F_TEXT, "x");
+    CHECK(!call(g, &b, 94, &st2, &m2) && m2.type == T_ERROR, "guest may not describe files");
+    msg_begin(&b, T_FILE_DELETE, 95); msg_str(&b, F_PATH, "Findme Folder"); call(a, &b, 95, &st, &m);
+
+    /* members, messages for people who are away, own password */
+    msg_begin(&b, T_ACCT_SET, 100); msg_str(&b, F_LOGIN, "ktest-away"); msg_str(&b, F_PASSWORD, "away-pass-1234"); msg_u32(&b, F_PERMS, P_USER);
+    call(a, &b, 100, &st, &m);
+    msg_begin(&b, T_MEMBER_LIST, 101);
+    CHECK(!call(a, &b, 101, &st, &m) && msg_get(&m, F_ACCOUNT, NULL), "member list");
+    msg_begin(&b, T_MEMBER_LIST, 102);
+    CHECK(!call(g, &b, 102, &st2, &m2) && m2.type == T_ERROR, "guests do not get the member list");
+    msg_begin(&b, T_MAIL_SEND, 103); msg_str(&b, F_LOGIN, "ktest-away"); msg_str(&b, F_TEXT, "read this later");
+    CHECK(!call(a, &b, 103, &st, &m) && m.type == (T_MAIL_SEND | T_OK), "leave a message for someone who is away");
+    { Buf s3 = {0}; Msg m3; Conn *aw = login(host, port, "ktest-away", "away-pass-1234", "Away", &m3, &s3);
+      t = NULL; CHECK(aw && !wait_event(aw, E_MAIL, &s3, &m3) && (t = msg_dup_str(&m3, F_TEXT)) && !strcmp(t, "read this later"), "it is delivered when they log in"); free(t);
+      msg_begin(&b, T_PASSWD, 104); msg_str(&b, F_PASSWORD, "wrong-old-pass"); msg_put(&b, F_NEW_PASSWORD, "new-pass-98765", 14);
+      CHECK(aw && !call(aw, &b, 104, &s3, &m3) && m3.type == T_ERROR, "password change needs the current password");
+      msg_begin(&b, T_PASSWD, 105); msg_str(&b, F_PASSWORD, "away-pass-1234"); msg_put(&b, F_NEW_PASSWORD, "new-pass-98765", 14);
+      CHECK(aw && !call(aw, &b, 105, &s3, &m3) && m3.type == (T_PASSWD | T_OK), "change own password");
+      conn_close(aw);
+      aw = login(host, port, "ktest-away", "new-pass-98765", "Away", &m3, &s3);
+      CHECK(aw && m3.type == (T_LOGIN | T_OK), "new password works");
+
+      /* bans take everyone at the address, the test included, so only on the scratch server */
+      if (getenv("KTEST_FULL")) {
+          uint32_t awid = 0; msg_get_u32(&m3, F_USER_ID, &awid);
+          msg_begin(&b, T_BAN, 106); msg_u32(&b, F_USER_ID, awid); msg_str(&b, F_TEXT, "test");
+          CHECK(!call(g, &b, 106, &st2, &m2) && m2.type == T_ERROR, "guest may not ban");
+          msg_begin(&b, T_BAN, 107); msg_u32(&b, F_USER_ID, awid); msg_str(&b, F_TEXT, "test");
+          CHECK(!call(a, &b, 107, &st, &m) && m.type == (T_BAN | T_OK), "admin bans a user");
+          CHECK(aw && !wait_event(aw, E_KICKED, &s3, &m3), "banned user is disconnected");
+          usleep(500000);
+          Conn *again = login(host, port, "", "", "Back", &m3, &s3);
+          CHECK(again && m3.type == T_ERROR, "banned address cannot come back");
+          conn_close(again);
+          /* the admin shares the address and was dropped too; a banned address cannot log in at all,
+           * which is why the ban list is also editable in bans.json. Here the admin is still connected. */
+          msg_begin(&b, T_BAN_LIST, 108); uint64_t when = 0; size_t l; const uint8_t *d;
+          int listed = !call(a, &b, 108, &st, &m) && (d = msg_get(&m, F_BAN, &l)) && l > 8;
+          CHECK(listed, "ban list");
+          if (listed) when = rd64(msg_get(&m, F_BAN, &l));
+          msg_begin(&b, T_UNBAN, 109); msg_u64(&b, F_TIME, when);
+          CHECK(!call(a, &b, 109, &st, &m) && m.type == (T_UNBAN | T_OK), "lift the ban");
+          again = login(host, port, "", "", "Back", &m3, &s3);
+          CHECK(again && m3.type == (T_LOGIN | T_OK), "and they can return");
+          conn_close(again);
+          conn_close(g);
+          g = login(host, port, "", "", "Gus", &m2, &st2);     /* the ban dropped the guest too: same address */
+          msg_get_u32(&m2, F_USER_ID, &gid);
+      }
+      conn_close(aw); }
+    msg_begin(&b, T_ACCT_DELETE, 110); msg_str(&b, F_LOGIN, "ktest-away"); call(a, &b, 110, &st, &m);
+    msg_begin(&b, T_LOG_GET, 111);
+    CHECK(!call(a, &b, 111, &st, &m) && msg_get(&m, F_LINE, NULL), "server log for administrators");
+    msg_begin(&b, T_LOG_GET, 112);
+    CHECK(g && !call(g, &b, 112, &st2, &m2) && m2.type == T_ERROR, "but not for guests");
+
+    /* the rest needs the server set up by tests/run.sh */
+    if (getenv("KTEST_FULL")) {
+        Buf s3 = {0}; Msg m3; char err2[100];
+        Conn *r = conn_open(host, port, err2, sizeof err2);
+        msg_begin(&b, T_REGISTER, 1); msg_str(&b, F_LOGIN, "ktest-self"); msg_str(&b, F_PASSWORD, "self-pass-1234"); msg_end(&b);
+        CHECK(r && !conn_send(r, &b) && !conn_read_frame(r, &s3, &m3) && m3.type == (T_REGISTER | T_OK), "register an account (open registration)");
+        conn_close(r);
+        Conn *me = login(host, port, "ktest-self", "self-pass-1234", "Self", &m3, &s3);
+        CHECK(me && m3.type == (T_LOGIN | T_OK), "and log in with it");
+        r = conn_open(host, port, err2, sizeof err2);
+        msg_begin(&b, T_REGISTER, 1); msg_str(&b, F_LOGIN, "admin"); msg_str(&b, F_PASSWORD, "self-pass-1234"); msg_end(&b);
+        CHECK(r && !conn_send(r, &b) && !conn_read_frame(r, &s3, &m3) && m3.type == T_ERROR, "cannot register a name that exists");
+        conn_close(r);
+
+        /* folder rules: "Drop" is a drop box, "Locked" is read-only, the allowance is 1 MB */
+        char small[] = "/tmp/ktest-small-XXXXXX"; int sfd = mkstemp(small); if (write(sfd, data, 2000) != 2000) return 1; close(sfd);
+        msg_begin(&b, T_FILE_UPLOAD, 120); msg_str(&b, F_PATH, "Drop/gift.bin"); msg_u64(&b, F_SIZE, 2000);
+        CHECK(me && !call(me, &b, 120, &s3, &m3) && m3.type == (T_FILE_UPLOAD | T_OK) && !run_xfer(host, port, me, &m3, 1, small, 2000), "upload into a drop box");
+        msg_begin(&b, T_FILE_LIST, 121); msg_str(&b, F_PATH, "Drop");
+        CHECK(me && !call(me, &b, 121, &s3, &m3) && m3.type == (T_FILE_LIST | T_OK) && !msg_get(&m3, F_ENTRY, NULL), "but not see what is inside");
+        msg_begin(&b, T_FILE_DOWNLOAD, 122); msg_str(&b, F_PATH, "Drop/gift.bin");
+        CHECK(me && !call(me, &b, 122, &s3, &m3) && m3.type == T_ERROR, "nor download from it");
+        msg_begin(&b, T_FILE_SEARCH, 123); msg_str(&b, F_TEXT, "gift");
+        CHECK(me && !call(me, &b, 123, &s3, &m3) && !msg_get(&m3, F_ENTRY, NULL), "nor find its contents by searching");
+        msg_begin(&b, T_FILE_LIST, 124); msg_str(&b, F_PATH, "Drop");
+        CHECK(!call(a, &b, 124, &st, &m) && msg_get(&m, F_ENTRY, NULL), "an administrator sees inside");
+        msg_begin(&b, T_FILE_UPLOAD, 125); msg_str(&b, F_PATH, "Locked/x.bin"); msg_u64(&b, F_SIZE, 2000);
+        CHECK(me && !call(me, &b, 125, &s3, &m3) && m3.type == T_ERROR, "read-only folder refuses uploads");
+        msg_begin(&b, T_FILE_UPLOAD, 126); msg_str(&b, F_PATH, "toobig.bin"); msg_u64(&b, F_SIZE, 2 * 1024 * 1024);
+        CHECK(me && !call(me, &b, 126, &s3, &m3) && m3.type == T_ERROR, "upload allowance is enforced");
+        msg_begin(&b, T_FILE_DELETE, 127); msg_str(&b, F_PATH, "Drop/gift.bin"); call(a, &b, 127, &st, &m);
+        msg_begin(&b, T_ACCT_DELETE, 128); msg_str(&b, F_LOGIN, "ktest-self"); call(a, &b, 128, &st, &m);
+        conn_close(me); unlink(small);
+    }
+
     msg_begin(&b, T_KICK, 50); msg_u32(&b, F_USER_ID, gid);
     CHECK(!call(a, &b, 50, &st, &m) && m.type == (T_KICK | T_OK), "kick");
     CHECK(!wait_event(g, E_KICKED, &st2, &m2), "guest is told they were kicked");

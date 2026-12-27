@@ -6,7 +6,7 @@ use proto::*;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
@@ -53,6 +53,70 @@ struct Config {
     tracker_port: u16,
     /// Let users show their own profile picture.
     allow_pictures: bool,
+    /// Let users talk in rooms.
+    allow_voice: bool,
+    /// Lines of main-chat history kept for people who join later (0 = none).
+    history_lines: usize,
+    /// "closed", "open" (anyone may create an account) or "approval"
+    /// (new accounts wait for an administrator).
+    registration: String,
+    /// Megabytes each account may upload in total (0 = no limit).
+    upload_quota_mb: u64,
+    /// Special folders: mode "dropbox" (upload only) or "readonly".
+    folders: Vec<FolderRule>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct FolderRule {
+    path: String,
+    mode: String,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Mode {
+    Normal,
+    DropBox,
+    ReadOnly,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Line {
+    time: u64,
+    emote: bool,
+    nick: String,
+    text: String,
+}
+
+fn line_blob(l: &Line) -> Vec<u8> {
+    let mut b = Vec::with_capacity(11 + l.nick.len() + l.text.len());
+    b.extend_from_slice(&l.time.to_be_bytes());
+    b.push(l.emote as u8);
+    b.extend_from_slice(&(l.nick.len() as u16).to_be_bytes());
+    b.extend_from_slice(l.nick.as_bytes());
+    b.extend_from_slice(l.text.as_bytes());
+    b
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Mail {
+    from: String,
+    time: u64,
+    text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Ban {
+    ip: String,
+    login: String,
+    nick: String,
+    reason: String,
+    by: String,
+    time: u64,
+}
+
+/// "a//b/" and "a/b" are the same folder.
+fn norm(path: &str) -> String {
+    path.split('/').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
 }
 
 impl Default for Config {
@@ -71,6 +135,11 @@ impl Default for Config {
             tracker_password: String::new(),
             tracker_port: 10701,
             allow_pictures: true,
+            allow_voice: true,
+            history_lines: 100,
+            registration: "closed".into(),
+            upload_quota_mb: 0,
+            folders: Vec::new(),
         }
     }
 }
@@ -79,6 +148,9 @@ impl Default for Config {
 struct Account {
     hash: String,
     perms: u32,
+    /// Registered by its owner and not yet approved by an administrator.
+    #[serde(default)]
+    pending: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -94,6 +166,8 @@ struct Post {
 // ---------------------------------------------------------------- state
 
 struct Session {
+    login: String,
+    ip: IpAddr,
     nick: String,
     icon: u16,
     avatar: Option<Arc<Vec<u8>>>,
@@ -105,12 +179,16 @@ struct Session {
 struct Room {
     name: String,
     members: Vec<u32>,
+    password: Option<String>,
+    topic: String,
+    history: VecDeque<Line>,
 }
 
 fn room_blob(id: u32, r: &Room) -> Vec<u8> {
     let mut b = Vec::with_capacity(8 + r.name.len());
     b.extend_from_slice(&id.to_be_bytes());
-    b.extend_from_slice(&(r.members.len() as u32).to_be_bytes());
+    let locked = if r.password.is_some() { FLAG_TOP } else { 0 };
+    b.extend_from_slice(&(r.members.len() as u32 | locked).to_be_bytes());
     b.extend_from_slice(r.name.as_bytes());
     b
 }
@@ -121,6 +199,7 @@ enum XferKind {
 }
 
 struct Xfer {
+    who: String,
     kind: XferKind,
     path: PathBuf,
     offset: u64,
@@ -137,6 +216,14 @@ struct Inner {
     next_post: u32,
     xfers: HashMap<[u8; 16], Xfer>,
     uploading: std::collections::HashSet<PathBuf>,
+    history: VecDeque<Line>,
+    history_dirty: bool,
+    mail: HashMap<String, Vec<Mail>>,
+    bans: Vec<Ban>,
+    log: VecDeque<Line>,
+    usage: HashMap<String, u64>,
+    comments: HashMap<String, String>,
+    regs: HashMap<IpAddr, (u32, Instant)>,
     rooms: HashMap<u32, Room>,
     next_room: u32,
     /// Recent failed logins, per address and account name.
@@ -213,6 +300,37 @@ impl State {
                 s.kick.notify_one();
             }
         }
+    }
+
+    /// Note something for the administrators: kept in memory for the
+    /// client's Server Log window and appended to server.log.
+    fn log(&self, g: &mut Inner, text: String) {
+        println!("kodiakd: {text}");
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(self.dir.join("server.log")) {
+            let _ = writeln!(f, "{} {}", now(), text);
+        }
+        g.log.push_back(Line { time: now(), emote: false, nick: String::new(), text });
+        while g.log.len() > 500 {
+            g.log.pop_front();
+        }
+    }
+
+    /// The rule for a folder (or a file inside it): the longest matching path wins.
+    fn mode(&self, rel: &str) -> Mode {
+        let rel = norm(rel).to_lowercase();
+        let mut best = (0usize, Mode::Normal);
+        for r in &self.cfg.folders {
+            let p = norm(&r.path).to_lowercase();
+            if p.is_empty() || !(rel == p || rel.starts_with(&format!("{p}/"))) || p.len() < best.0 {
+                continue;
+            }
+            best = (p.len(), match r.mode.as_str() {
+                "dropbox" => Mode::DropBox,
+                "readonly" => Mode::ReadOnly,
+                _ => Mode::Normal,
+            });
+        }
+        best.1
     }
 
     fn send_to(inner: &Inner, msg: &Msg, ids: &[u32]) {
@@ -302,6 +420,11 @@ async fn handle(tcp: TcpStream, addr: SocketAddr, acceptor: TlsAcceptor, st: Arc
     let Ok(Ok(first)) = timeout(Duration::from_secs(20), read_frame(&mut tls)).await else { return };
     match first.ty {
         T_LOGIN => session(tls, addr, st, first).await,
+        T_REGISTER => {
+            let reply = register(&st, addr, &first).await;
+            let _ = send_now(&mut tls, reply).await;
+            let _ = tls.shutdown().await;
+        }
         T_XFER => {
             if let Err(e) = transfer(tls, st, first).await {
                 eprintln!("kodiakd: transfer from {addr} ended: {e}");
@@ -309,6 +432,64 @@ async fn handle(tcp: TcpStream, addr: SocketAddr, acceptor: TlsAcceptor, st: Arc
         }
         _ => {}
     }
+}
+
+/// A ban names an address and, when the person had one, an account.
+/// Administrators are never caught by an address ban, so banning someone
+/// on your own network cannot lock you out of your own server.
+fn is_banned(g: &Inner, ip: IpAddr, login: &str) -> bool {
+    let ip = ip.to_string();
+    let admin = g.accounts.get(login).map(|a| a.perms & P_ACCOUNTS != 0).unwrap_or(false);
+    g.bans.iter().any(|b| (b.ip == ip && !admin) || (!login.is_empty() && b.login == login))
+}
+
+/// Create an account for whoever asks, if the server allows that.
+async fn register(st: &Arc<State>, addr: SocketAddr, m: &Msg) -> Msg {
+    let fail = |code: u16, text: &str| error(m.txn, code, text);
+    let open = match st.cfg.registration.as_str() {
+        "open" => true,
+        "approval" => false,
+        _ => return fail(ERR_DENIED, "This server does not let you create your own account. Ask its administrator."),
+    };
+    let name = clean_line(m.get_str(F_LOGIN).unwrap_or(""), 32).to_lowercase();
+    let pw = m.get_str(F_PASSWORD).unwrap_or("").to_string();
+    if !valid_login(&name) || name.chars().any(|c| !(c.is_alphanumeric() || "-_.".contains(c))) {
+        return fail(ERR_BAD_REQUEST, "Use letters, digits, dash, dot or underscore for the login name.");
+    }
+    if pw.len() < 8 {
+        return fail(ERR_BAD_REQUEST, "Use a password of at least 8 characters.");
+    }
+    {
+        let mut g = st.inner.lock().unwrap();
+        if is_banned(&g, addr.ip(), "") {
+            return fail(ERR_DENIED, "You are banned from this server.");
+        }
+        if g.accounts.contains_key(&name) {
+            return fail(ERR_EXISTS, "That login name is taken.");
+        }
+        g.regs.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(3600));
+        let e = g.regs.entry(addr.ip()).or_insert((0, Instant::now()));
+        if e.0 >= 3 {
+            return fail(ERR_FULL, "Too many new accounts from your address. Try again later.");
+        }
+        e.0 += 1;
+    }
+    let hash = tokio::task::spawn_blocking(move || hash_password(&pw)).await.unwrap_or_default();
+    if hash.is_empty() {
+        return fail(ERR_INTERNAL, "Could not create the account.");
+    }
+    let mut g = st.inner.lock().unwrap();
+    if g.accounts.contains_key(&name) || g.accounts.len() >= 5000 {
+        return fail(ERR_EXISTS, "That login name is taken.");
+    }
+    g.accounts.insert(name.clone(), Account { hash, perms: P_USER, pending: !open });
+    st.save_json("accounts.json", &g.accounts);
+    st.log(&mut g, format!("{name} registered from {}{}", addr.ip(), if open { "" } else { " (waiting for approval)" }));
+    Msg::new(T_REGISTER | T_OK, m.txn).str(F_TEXT, if open {
+        "Your account is ready. You can log in now."
+    } else {
+        "Your account was created. An administrator has to approve it before you can log in."
+    })
 }
 
 async fn send_now(tls: &mut Tls, m: Msg) -> io::Result<()> {
@@ -333,6 +514,15 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
     };
     if blocked {
         let _ = send_now(&mut tls, error(txn, ERR_AUTH, "Too many failed logins. Try again in a few minutes.")).await;
+        return;
+    }
+    let (banned, pending) = {
+        let g = st.inner.lock().unwrap();
+        (is_banned(&g, addr.ip(), &login), g.accounts.get(&login).map(|a| a.pending).unwrap_or(false))
+    };
+    if banned || pending {
+        let why = if banned { "You are banned from this server." } else { "Your account is waiting for an administrator's approval." };
+        let _ = send_now(&mut tls, error(txn, ERR_DENIED, why)).await;
         return;
     }
 
@@ -387,7 +577,7 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
             g.next_id += 1;
             let id = g.next_id;
             nick = unique_nick(&g, id, &login, nick);
-            let s = Session { nick: nick.clone(), icon, avatar: avatar.clone(), perms, tx: tx.clone(), kick: kick.clone() };
+            let s = Session { login: login.clone(), ip: addr.ip(), nick: nick.clone(), icon, avatar: avatar.clone(), perms, tx: tx.clone(), kick: kick.clone() };
             let ev = Msg::new(E_USER_JOIN, 0).bytes(F_USER, user_blob(id, &s));
             State::broadcast(&g, &ev, None, 0);
             g.users.insert(id, s);
@@ -398,7 +588,10 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
         let _ = send_now(&mut tls, error(txn, ERR_FULL, "The server is full.")).await;
         return;
     };
-    println!("kodiakd: {nick} ({}) joined from {addr}", if login.is_empty() { "guest" } else { &login });
+    {
+        let mut g = st.inner.lock().unwrap();
+        st.log(&mut g, format!("{nick} ({}) joined from {}", if login.is_empty() { "guest" } else { &login }, addr.ip()));
+    }
 
     let hello = Msg::new(T_LOGIN | T_OK, txn)
         .u16(F_VERSION, VERSION)
@@ -408,6 +601,17 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
         .u32(F_PERMS, perms)
         .str(F_NICK, &nick);
     let _ = tx.try_send(Arc::new(hello.encode()));
+    if !login.is_empty() {
+        // messages left while this account was away
+        let mut g = st.inner.lock().unwrap();
+        if let Some(list) = g.mail.remove(&login) {
+            for mail in list {
+                let ev = Msg::new(E_MAIL, 0).str(F_AUTHOR, &mail.from).str(F_TEXT, &mail.text).u64(F_TIME, mail.time);
+                let _ = tx.try_send(Arc::new(ev.encode()));
+            }
+            st.save_json("mail.json", &g.mail);
+        }
+    }
 
     let (mut rd, mut wr) = tokio::io::split(tls);
     let writer = tokio::spawn(async move {
@@ -420,6 +624,7 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
     });
 
     let author = if login.is_empty() { nick.clone() } else { login.clone() };
+    let (mut voice_window, mut voice_count) = (Instant::now(), 0u32);
     loop {
         let frame = tokio::select! {
             _ = kick.notified() => break,
@@ -428,6 +633,19 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
                 _ => break,
             },
         };
+        if frame.ty == T_VOICE {
+            // Voice is fire-and-forget: no reply, and it is dropped rather
+            // than queued when the sender floods or a listener falls behind.
+            if voice_window.elapsed() > Duration::from_secs(1) {
+                voice_window = Instant::now();
+                voice_count = 0;
+            }
+            voice_count += 1;
+            if st.cfg.allow_voice && voice_count <= 80 {
+                relay_voice(&st, id, &frame);
+            }
+            continue;
+        }
         let txn = frame.txn;
         let reply = match dispatch(&st, id, perms, &author, &login, &frame) {
             Ok(m) => m,
@@ -449,7 +667,28 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
     }
     drop(tx);
     let _ = timeout(Duration::from_secs(5), writer).await;
-    println!("kodiakd: user {id} left");
+    let mut g = st.inner.lock().unwrap();
+    st.log(&mut g, format!("{nick} left"));
+}
+
+fn relay_voice(st: &Arc<State>, id: u32, m: &Msg) {
+    let (Some(room), Some(audio)) = (m.get_u32(F_ROOM_ID), m.get(F_AUDIO)) else { return };
+    if audio.is_empty() || audio.len() > 1500 {
+        return;
+    }
+    let g = st.inner.lock().unwrap();
+    let Some(r) = g.rooms.get(&room) else { return };
+    if !r.members.contains(&id) {
+        return;
+    }
+    let data = Arc::new(Msg::new(E_VOICE, 0).u32(F_ROOM_ID, room).u32(F_USER_ID, id).bytes(F_AUDIO, audio.to_vec()).encode());
+    for u in r.members.iter().filter(|u| **u != id) {
+        if let Some(s) = g.users.get(u) {
+            if s.tx.capacity() > 128 {
+                let _ = s.tx.try_send(data.clone());
+            }
+        }
+    }
 }
 
 fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: &Msg) -> Reply {
@@ -537,22 +776,131 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 return bad("Empty message.");
             }
             let room = m.get_u32(F_ROOM_ID).unwrap_or(0);
-            let g = st.inner.lock().unwrap();
+            let emote = m.get(F_EMOTE).map(|b| b == [1]).unwrap_or(false);
+            let mut g = st.inner.lock().unwrap();
             let nick = g.users.get(&id).map(|s| s.nick.clone()).unwrap_or_default();
-            let ev = Msg::new(E_CHAT, 0)
-                .u32(F_USER_ID, id)
-                .str(F_NICK, &nick)
-                .str(F_TEXT, &text)
-                .u8(F_EMOTE, m.get(F_EMOTE).map(|b| (b == [1]) as u8).unwrap_or(0))
-                .u64(F_TIME, now());
+            let line = Line { time: now(), emote, nick: nick.clone(), text: text.clone() };
+            let ev = Msg::new(E_CHAT, 0).u32(F_USER_ID, id).str(F_NICK, &nick).str(F_TEXT, &text).u8(F_EMOTE, emote as u8).u64(F_TIME, line.time);
             if room == 0 {
                 State::broadcast(&g, &ev, None, 0);
+                if st.cfg.history_lines > 0 {
+                    g.history.push_back(line);
+                    while g.history.len() > st.cfg.history_lines {
+                        g.history.pop_front();
+                    }
+                    g.history_dirty = true;
+                }
             } else {
-                match g.rooms.get(&room) {
-                    Some(r) if r.members.contains(&id) => State::send_to(&g, &ev.u32(F_ROOM_ID, room), &r.members),
+                match g.rooms.get_mut(&room) {
+                    Some(r) if r.members.contains(&id) => {
+                        r.history.push_back(line);
+                        while r.history.len() > 50 {
+                            r.history.pop_front();
+                        }
+                    }
                     _ => return Err((ERR_DENIED, "You are not in that room.".into())),
                 }
+                State::send_to(&g, &ev.u32(F_ROOM_ID, room), &g.rooms[&room].members);
             }
+            Ok(ok)
+        }
+
+        T_CHAT_HISTORY => {
+            let room = m.get_u32(F_ROOM_ID).unwrap_or(0);
+            let g = st.inner.lock().unwrap();
+            let lines = if room == 0 {
+                &g.history
+            } else {
+                match g.rooms.get(&room) {
+                    Some(r) if r.members.contains(&id) => &r.history,
+                    _ => return Err((ERR_DENIED, "You are not in that room.".into())),
+                }
+            };
+            let mut r = ok.u32(F_ROOM_ID, room);
+            for l in lines {
+                r = r.bytes(F_LINE, line_blob(l));
+            }
+            Ok(r)
+        }
+
+        T_ROOM_TOPIC => {
+            let rid = m.get_u32(F_ROOM_ID).unwrap_or(0);
+            let topic = clean_line(m.get_str(F_TEXT).unwrap_or(""), 120);
+            let mut g = st.inner.lock().unwrap();
+            let nick = g.users.get(&id).map(|s| s.nick.clone()).unwrap_or_default();
+            match g.rooms.get_mut(&rid) {
+                Some(r) if r.members.contains(&id) => r.topic = topic.clone(),
+                _ => return Err((ERR_DENIED, "You are not in that room.".into())),
+            }
+            let ev = Msg::new(E_ROOM_TOPIC, 0).u32(F_ROOM_ID, rid).str(F_TEXT, &topic).str(F_NICK, &nick);
+            State::send_to(&g, &ev, &g.rooms[&rid].members);
+            Ok(ok)
+        }
+
+        T_MEMBER_LIST => {
+            if login.is_empty() {
+                return deny("see the member list as a guest");
+            }
+            let g = st.inner.lock().unwrap();
+            let online: std::collections::HashSet<&str> = g.users.values().map(|s| s.login.as_str()).collect();
+            let mut names: Vec<_> = g.accounts.iter().filter(|(_, a)| !a.pending).map(|(n, _)| n).collect();
+            names.sort();
+            let mut r = ok;
+            for n in names {
+                let mut b = (online.contains(n.as_str()) as u32).to_be_bytes().to_vec();
+                b.extend_from_slice(n.as_bytes());
+                r = r.bytes(F_ACCOUNT, b);
+            }
+            Ok(r)
+        }
+
+        T_MAIL_SEND => {
+            if login.is_empty() || !can(P_PM) {
+                return deny("leave messages (you need an account)");
+            }
+            let target = m.get_str(F_LOGIN).unwrap_or("").trim().to_lowercase();
+            let text = clean_text(m.get_str(F_TEXT).unwrap_or(""), 4000);
+            if text.trim().is_empty() {
+                return bad("Empty message.");
+            }
+            let mut g = st.inner.lock().unwrap();
+            if !g.accounts.get(&target).map(|a| !a.pending).unwrap_or(false) {
+                return Err((ERR_NOT_FOUND, "There is no member with that name.".into()));
+            }
+            let online: Vec<u32> = g.users.iter().filter(|(_, s)| s.login == target).map(|(k, _)| *k).collect();
+            if !online.is_empty() {
+                let ev = Msg::new(E_MAIL, 0).str(F_AUTHOR, login).str(F_TEXT, &text).u64(F_TIME, now());
+                State::send_to(&g, &ev, &online);
+            } else {
+                let boxed = g.mail.entry(target).or_default();
+                if boxed.len() >= 50 {
+                    return Err((ERR_FULL, "Their message box is full.".into()));
+                }
+                boxed.push(Mail { from: login.to_string(), time: now(), text });
+                st.save_json("mail.json", &g.mail);
+            }
+            Ok(ok)
+        }
+
+        T_PASSWD => {
+            if login.is_empty() {
+                return deny("change a password as a guest");
+            }
+            let new = m.get_str(F_NEW_PASSWORD).unwrap_or("");
+            if new.len() < 8 {
+                return bad("Use a password of at least 8 characters.");
+            }
+            let hash = st.inner.lock().unwrap().accounts.get(login).map(|a| a.hash.clone()).unwrap_or_default();
+            if !verify_password(&hash, m.get_str(F_PASSWORD).unwrap_or("")) {
+                return Err((ERR_AUTH, "The current password is not right.".into()));
+            }
+            let fresh = hash_password(new);
+            let mut g = st.inner.lock().unwrap();
+            if let Some(a) = g.accounts.get_mut(login) {
+                a.hash = fresh;
+            }
+            st.save_json("accounts.json", &g.accounts);
+            st.log(&mut g, format!("{login} changed their password"));
             Ok(ok)
         }
 
@@ -584,7 +932,8 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             }
             g.next_room += 1;
             let rid = g.next_room;
-            let room = Room { name, members: vec![id] };
+            let password = m.get_str(F_PASSWORD).filter(|p| !p.is_empty()).map(|p| p.chars().take(64).collect::<String>());
+            let room = Room { name, members: vec![id], password, topic: String::new(), history: VecDeque::new() };
             State::broadcast(&g, &Msg::new(E_ROOM_CHANGE, 0).bytes(F_ROOM, room_blob(rid, &room)), None, 0);
             g.rooms.insert(rid, room);
             Ok(ok.u32(F_ROOM_ID, rid))
@@ -601,6 +950,11 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             };
             let joined = !r.members.contains(&id);
             if joined {
+                if let Some(pw) = &r.password {
+                    if m.get_str(F_PASSWORD) != Some(pw.as_str()) {
+                        return Err((ERR_AUTH, "That room needs a password.".into()));
+                    }
+                }
                 if r.members.len() >= 500 {
                     return Err((ERR_FULL, "That room is full.".into()));
                 }
@@ -612,7 +966,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 State::send_to(&g, &Msg::new(E_ROOM_JOIN, 0).u32(F_ROOM_ID, rid).u32(F_USER_ID, id), &others);
                 State::broadcast(&g, &Msg::new(E_ROOM_CHANGE, 0).bytes(F_ROOM, room_blob(rid, r)), None, 0);
             }
-            let mut rep = ok.u32(F_ROOM_ID, rid).str(F_NAME, &r.name);
+            let mut rep = ok.u32(F_ROOM_ID, rid).str(F_NAME, &r.name).str(F_TEXT, &r.topic);
             for u in &r.members {
                 rep = rep.u32(F_USER_ID, *u);
             }
@@ -635,7 +989,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             names.sort_by(|a, b| a.0.cmp(b.0));
             let mut r = ok;
             for (n, a) in names {
-                let mut b = a.perms.to_be_bytes().to_vec();
+                let mut b = (a.perms | if a.pending { FLAG_TOP } else { 0 }).to_be_bytes().to_vec();
                 b.extend_from_slice(n.as_bytes());
                 r = r.bytes(F_ACCOUNT, b);
             }
@@ -669,16 +1023,18 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                     if let Some(h) = hash {
                         a.hash = h;
                     }
+                    a.pending = false; // saving a waiting account approves it
                 }
                 None => {
                     let Some(h) = hash else { return bad("A new account needs a password.") };
                     if g.accounts.len() >= 5000 {
                         return Err((ERR_FULL, "There are too many accounts.".into()));
                     }
-                    g.accounts.insert(name, Account { hash: h, perms: perms.unwrap_or(P_USER) });
+                    g.accounts.insert(name.clone(), Account { hash: h, perms: perms.unwrap_or(P_USER), pending: false });
                 }
             }
             st.save_json("accounts.json", &g.accounts);
+            st.log(&mut g, format!("{author} saved the account {name}"));
             Ok(ok)
         }
 
@@ -694,7 +1050,9 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             if g.accounts.remove(&name).is_none() {
                 return Err((ERR_NOT_FOUND, "There is no such account.".into()));
             }
+            g.mail.remove(&name);
             st.save_json("accounts.json", &g.accounts);
+            st.log(&mut g, format!("{author} deleted the account {name}"));
             Ok(ok)
         }
 
@@ -723,7 +1081,12 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             if !can(P_DOWNLOAD) && !can(P_UPLOAD) {
                 return deny("browse files");
             }
-            let dir = st.resolve(m.get_str(F_PATH).unwrap_or(""), true)?;
+            let rel = m.get_str(F_PATH).unwrap_or("");
+            let dir = st.resolve(rel, true)?;
+            let mode = st.mode(rel);
+            if mode == Mode::DropBox && !can(P_DELETE) {
+                return Ok(ok.str(F_TEXT, "Drop box: you can upload here, but only administrators see what is inside."));
+            }
             let rd = std::fs::read_dir(&dir).map_err(|_| (ERR_NOT_FOUND, "That is not a folder.".to_string()))?;
             let mut items: Vec<(u8, u64, u64, String)> = Vec::new();
             for e in rd.flatten() {
@@ -749,20 +1112,130 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 b.extend_from_slice(name.as_bytes());
                 r = r.bytes(F_ENTRY, b);
             }
+            match mode {
+                Mode::DropBox => r = r.str(F_TEXT, "Drop box"),
+                Mode::ReadOnly if !can(P_DELETE) => r = r.str(F_TEXT, "Read-only"),
+                _ => {}
+            }
             Ok(r)
+        }
+
+        T_FILE_SEARCH => {
+            if !can(P_DOWNLOAD) {
+                return deny("search files");
+            }
+            let q = clean_line(m.get_str(F_TEXT).unwrap_or(""), 60).to_lowercase();
+            if q.chars().count() < 2 {
+                return bad("Type at least two letters to search for.");
+            }
+            let admin = can(P_DELETE);
+            let mut found: Vec<(u8, u64, u64, String)> = Vec::new();
+            let mut stack = vec![(st.root.clone(), String::new(), 0u32)];
+            let mut seen = 0u32;
+            'walk: while let Some((dir, rel, depth)) = stack.pop() {
+                if st.mode(&rel) == Mode::DropBox && !admin {
+                    continue;
+                }
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                for e in rd.flatten() {
+                    seen += 1;
+                    if seen > 50000 {
+                        break 'walk;
+                    }
+                    let Ok(name) = e.file_name().into_string() else { continue };
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let Ok(md) = e.path().symlink_metadata() else { continue };
+                    let kind = if md.is_dir() { 1 } else if md.is_file() { 0 } else { continue };
+                    let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+                    if name.to_lowercase().contains(&q) {
+                        let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                        found.push((kind, if kind == 1 { 0 } else { md.len() }, mtime, path.clone()));
+                        if found.len() >= 300 {
+                            break 'walk;
+                        }
+                    }
+                    if kind == 1 && depth < 32 {
+                        stack.push((e.path(), path, depth + 1));
+                    }
+                }
+            }
+            found.sort_by_key(|a| a.3.to_lowercase());
+            let mut r = ok;
+            for (kind, size, mtime, path) in found {
+                let mut b = Vec::with_capacity(17 + path.len());
+                b.push(kind);
+                b.extend_from_slice(&size.to_be_bytes());
+                b.extend_from_slice(&mtime.to_be_bytes());
+                b.extend_from_slice(path.as_bytes());
+                r = r.bytes(F_ENTRY, b);
+            }
+            Ok(r)
+        }
+
+        T_FILE_INFO => {
+            if !can(P_DOWNLOAD) && !can(P_UPLOAD) {
+                return deny("browse files");
+            }
+            let rel = m.get_str(F_PATH).unwrap_or("");
+            let path = st.resolve(rel, true)?;
+            if st.mode(rel) == Mode::DropBox && !can(P_DELETE) {
+                return deny("look inside a drop box");
+            }
+            let md = path.metadata().map_err(|_| (ERR_NOT_FOUND, "No such file or folder.".to_string()))?;
+            let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            let g = st.inner.lock().unwrap();
+            let comment = g.comments.get(&norm(rel)).cloned().unwrap_or_default();
+            Ok(ok.str(F_TEXT, &comment).u64(F_SIZE, if md.is_dir() { 0 } else { md.len() }).u64(F_TIME, mtime))
+        }
+
+        T_FILE_COMMENT => {
+            if !can(P_UPLOAD) && !can(P_DELETE) {
+                return deny("describe files");
+            }
+            let rel = m.get_str(F_PATH).unwrap_or("");
+            st.resolve(rel, true)?;
+            if st.mode(rel) != Mode::Normal && !can(P_DELETE) {
+                return deny("change anything in that folder");
+            }
+            let key = norm(rel);
+            if key.is_empty() {
+                return bad("Pick a file or folder first.");
+            }
+            let text = clean_text(m.get_str(F_TEXT).unwrap_or(""), 500);
+            let mut g = st.inner.lock().unwrap();
+            if text.trim().is_empty() {
+                g.comments.remove(&key);
+            } else {
+                if g.comments.len() >= 20000 && !g.comments.contains_key(&key) {
+                    return Err((ERR_FULL, "There are too many file descriptions.".into()));
+                }
+                g.comments.insert(key, text);
+            }
+            st.save_json("comments.json", &g.comments);
+            Ok(ok)
         }
 
         T_FILE_DOWNLOAD => {
             if !can(P_DOWNLOAD) {
                 return deny("download files");
             }
-            let path = st.resolve(m.get_str(F_PATH).unwrap_or(""), true)?;
+            let rel = m.get_str(F_PATH).unwrap_or("");
+            if st.mode(rel) == Mode::DropBox && !can(P_DELETE) {
+                return deny("download from a drop box");
+            }
+            let path = st.resolve(rel, true)?;
             let md = path.metadata().map_err(|_| (ERR_NOT_FOUND, "No such file.".to_string()))?;
             if !md.is_file() {
                 return bad("Only files can be downloaded.");
             }
             let offset = m.get_u64(F_OFFSET).unwrap_or(0).min(md.len());
-            let token = new_token(st, Xfer { kind: XferKind::Download, path, offset, size: md.len(), expires: Instant::now() + Duration::from_secs(60) });
+            {
+                let mut g = st.inner.lock().unwrap();
+                st.log(&mut g, format!("{author} downloaded {}", norm(rel)));
+            }
+            let token = new_token(st, Xfer { who: author.to_string(), kind: XferKind::Download, path, offset, size: md.len(), expires: Instant::now() + Duration::from_secs(60) });
             Ok(ok.bytes(F_TOKEN, token.to_vec()).u64(F_SIZE, md.len()).u64(F_OFFSET, offset))
         }
 
@@ -774,7 +1247,18 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             if size > st.cfg.max_upload_bytes {
                 return bad("That file is larger than this server accepts.");
             }
-            let final_path = st.resolve(m.get_str(F_PATH).unwrap_or(""), false)?;
+            let rel = m.get_str(F_PATH).unwrap_or("");
+            if st.mode(rel) == Mode::ReadOnly && !can(P_DELETE) {
+                return Err((ERR_DENIED, "That folder is read-only.".into()));
+            }
+            let who = if login.is_empty() { "guest" } else { login };
+            if st.cfg.upload_quota_mb > 0 && !can(P_DELETE) {
+                let used = st.inner.lock().unwrap().usage.get(who).copied().unwrap_or(0);
+                if used.saturating_add(size) > st.cfg.upload_quota_mb.saturating_mul(1024 * 1024) {
+                    return Err((ERR_FULL, format!("That would go over your upload allowance of {} MB.", st.cfg.upload_quota_mb)));
+                }
+            }
+            let final_path = st.resolve(rel, false)?;
             if final_path == st.root {
                 return bad("Missing file name.");
             }
@@ -786,7 +1270,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             let part = final_path.with_file_name(format!(".{name}.part"));
             let have = part.metadata().map(|m| m.len()).unwrap_or(0);
             let offset = if have <= size { have } else { 0 };
-            let token = new_token(st, Xfer { kind: XferKind::Upload { final_path }, path: part, offset, size, expires: Instant::now() + Duration::from_secs(60) });
+            let token = new_token(st, Xfer { who: who.to_string(), kind: XferKind::Upload { final_path }, path: part, offset, size, expires: Instant::now() + Duration::from_secs(60) });
             Ok(ok.bytes(F_TOKEN, token.to_vec()).u64(F_OFFSET, offset))
         }
 
@@ -794,7 +1278,11 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             if !can(P_MKDIR) {
                 return deny("create folders");
             }
-            let path = st.resolve(m.get_str(F_PATH).unwrap_or(""), false)?;
+            let rel = m.get_str(F_PATH).unwrap_or("");
+            if st.mode(rel) == Mode::ReadOnly && !can(P_DELETE) {
+                return Err((ERR_DENIED, "That folder is read-only.".into()));
+            }
+            let path = st.resolve(rel, false)?;
             if path.exists() {
                 return Err((ERR_EXISTS, "That name is already taken.".into()));
             }
@@ -830,6 +1318,12 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                     (ERR_INTERNAL, format!("Could not delete: {e}"))
                 }
             })?;
+            let rel = norm(m.get_str(F_PATH).unwrap_or(""));
+            let mut g = st.inner.lock().unwrap();
+            if g.comments.remove(&rel).is_some() {
+                st.save_json("comments.json", &g.comments);
+            }
+            st.log(&mut g, format!("{author} deleted {rel}"));
             Ok(ok)
         }
 
@@ -923,6 +1417,80 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 kick.notify_one();
             });
             Ok(ok)
+        }
+
+        T_BAN => {
+            if !can(P_KICK) {
+                return deny("ban users");
+            }
+            let who = m.get_u32(F_USER_ID).unwrap_or(0);
+            let reason = clean_line(m.get_str(F_TEXT).unwrap_or(""), 200);
+            let mut g = st.inner.lock().unwrap();
+            let Some(s) = g.users.get(&who) else {
+                return Err((ERR_NOT_FOUND, "That user is no longer connected.".into()));
+            };
+            if who == id || s.perms & P_ACCOUNTS != 0 {
+                return bad("Administrators cannot be banned. Change their account first.");
+            }
+            let ban = Ban { ip: s.ip.to_string(), login: s.login.clone(), nick: s.nick.clone(), reason, by: author.to_string(), time: now() };
+            // everyone connected from that address or account goes
+            for s in g.users.values().filter(|s| {
+                s.perms & P_ACCOUNTS == 0 && (s.ip.to_string() == ban.ip || (!ban.login.is_empty() && s.login == ban.login))
+            }) {
+                let ev = Msg::new(E_KICKED, 0).str(F_TEXT, "You were banned from this server.");
+                let _ = s.tx.try_send(Arc::new(ev.encode()));
+                let kick = s.kick.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    kick.notify_one();
+                });
+            }
+            st.log(&mut g, format!("{author} banned {} ({}{})", ban.nick, ban.ip, if ban.login.is_empty() { String::new() } else { format!(", account {}", ban.login) }));
+            g.bans.push(ban);
+            st.save_json("bans.json", &g.bans);
+            Ok(ok)
+        }
+
+        T_BAN_LIST => {
+            if !can(P_KICK) {
+                return deny("see the ban list");
+            }
+            let g = st.inner.lock().unwrap();
+            let mut r = ok;
+            for b in &g.bans {
+                let mut blob = b.time.to_be_bytes().to_vec();
+                blob.extend_from_slice(format!("{}\n{}\n{}\n{}\n{}", b.ip, b.login, b.nick, b.reason, b.by).as_bytes());
+                r = r.bytes(F_BAN, blob);
+            }
+            Ok(r)
+        }
+
+        T_UNBAN => {
+            if !can(P_KICK) {
+                return deny("lift bans");
+            }
+            let when = m.get_u64(F_TIME).unwrap_or(0);
+            let mut g = st.inner.lock().unwrap();
+            let before = g.bans.len();
+            g.bans.retain(|b| b.time != when);
+            if g.bans.len() == before {
+                return Err((ERR_NOT_FOUND, "That ban is already gone.".into()));
+            }
+            st.save_json("bans.json", &g.bans);
+            st.log(&mut g, format!("{author} lifted a ban"));
+            Ok(ok)
+        }
+
+        T_LOG_GET => {
+            if !can(P_ACCOUNTS) {
+                return deny("read the server log");
+            }
+            let g = st.inner.lock().unwrap();
+            let mut r = ok;
+            for l in g.log.iter().rev().take(300).collect::<Vec<_>>().into_iter().rev() {
+                r = r.bytes(F_LINE, line_blob(l));
+            }
+            Ok(r)
         }
 
         T_BROADCAST => {
@@ -1061,6 +1629,11 @@ async fn transfer(mut tls: Tls, st: Arc<State>, first: Msg) -> Res<()> {
                 error(0, ERR_EXISTS, "A file with that name appeared during the upload.")
             } else {
                 tokio::fs::rename(&x.path, &final_path).await?;
+                let mut g = st.inner.lock().unwrap();
+                *g.usage.entry(x.who.clone()).or_insert(0) += x.size;
+                st.save_json("usage.json", &g.usage);
+                let shown = final_path.strip_prefix(&st.root).unwrap_or(&final_path).display().to_string();
+                st.log(&mut g, format!("{} uploaded {shown}", x.who));
                 Msg::new(T_XFER | T_OK, 1)
             };
             send_now(&mut tls, done).await?;
@@ -1147,7 +1720,7 @@ fn user_command(dir: &Path, args: &[String]) -> Res<()> {
                 }
             }
             let pw = read_password(&format!("Password for {n}: "))?;
-            accounts.insert(n.clone(), Account { hash: hash_password(&pw), perms });
+            accounts.insert(n.clone(), Account { hash: hash_password(&pw), perms, pending: false });
             println!("added {n}");
         }
         (Some("passwd"), Some(n)) => {
@@ -1200,7 +1773,17 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
     if accounts.is_empty() {
         println!("kodiakd: no accounts yet. Create one with: kodiakd user add NAME --admin");
     }
-    let inner = Inner { next_post: news.iter().map(|p| p.id).max().unwrap_or(0), news, accounts, ..Default::default() };
+    let inner = Inner {
+        next_post: news.iter().map(|p| p.id).max().unwrap_or(0),
+        news,
+        accounts,
+        history: load_json(&dir.join("history.json")),
+        mail: load_json(&dir.join("mail.json")),
+        bans: load_json(&dir.join("bans.json")),
+        usage: load_json(&dir.join("usage.json")),
+        comments: load_json(&dir.join("comments.json")),
+        ..Default::default()
+    };
     let st = Arc::new(State { root: dir.join("files").canonicalize()?, dir, cfg: cfg.clone(), inner: Mutex::new(inner) });
 
     let swept = sweep_parts(&st.root, 0);
@@ -1211,6 +1794,21 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
     println!("kodiakd: \"{}\" listening on {}:{}", cfg.name, cfg.bind, cfg.port);
     println!("kodiakd: sharing {}", st.root.display());
     println!("kodiakd: certificate fingerprint (SHA-256):\n  {fp}");
+
+    {
+        // chat history is written out once a minute, when it has changed
+        let st = st.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let mut g = st.inner.lock().unwrap();
+                if g.history_dirty {
+                    g.history_dirty = false;
+                    st.save_json("history.json", &g.history);
+                }
+            }
+        });
+    }
 
     for entry in cfg.trackers.clone() {
         let st = st.clone();
@@ -1232,11 +1830,15 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
         });
     }
 
+    // systemd stops services with SIGTERM
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let live = Arc::new(tokio::sync::Semaphore::new(cfg.max_users * 4 + 16));
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = async { tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} } } => {
                 println!("kodiakd: shutting down");
+                let g = st.inner.lock().unwrap();
+                st.save_json("history.json", &g.history);
                 return Ok(());
             }
             acc = listener.accept() => {

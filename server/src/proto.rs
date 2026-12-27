@@ -11,23 +11,37 @@ pub const T_SET_NICK: u16 = 0x02;
 pub const T_USER_LIST: u16 = 0x03;
 pub const T_SET_AVATAR: u16 = 0x04;
 pub const T_AVATAR_GET: u16 = 0x05;
+pub const T_REGISTER: u16 = 0x06;
+pub const T_PASSWD: u16 = 0x07;
 pub const T_CHAT_SEND: u16 = 0x10;
 pub const T_PM_SEND: u16 = 0x11;
 pub const T_ROOM_LIST: u16 = 0x12;
 pub const T_ROOM_CREATE: u16 = 0x13;
 pub const T_ROOM_JOIN: u16 = 0x14;
 pub const T_ROOM_LEAVE: u16 = 0x15;
+pub const T_VOICE: u16 = 0x16;
+pub const T_CHAT_HISTORY: u16 = 0x17;
+pub const T_MAIL_SEND: u16 = 0x18;
+pub const T_MEMBER_LIST: u16 = 0x19;
+pub const T_ROOM_TOPIC: u16 = 0x1a;
 pub const T_FILE_LIST: u16 = 0x20;
 pub const T_FILE_DOWNLOAD: u16 = 0x21;
 pub const T_FILE_UPLOAD: u16 = 0x22;
 pub const T_FILE_MKDIR: u16 = 0x23;
 pub const T_FILE_DELETE: u16 = 0x24;
+pub const T_FILE_SEARCH: u16 = 0x25;
+pub const T_FILE_COMMENT: u16 = 0x26;
+pub const T_FILE_INFO: u16 = 0x27;
 pub const T_NEWS_LIST: u16 = 0x30;
 pub const T_NEWS_GET: u16 = 0x31;
 pub const T_NEWS_POST: u16 = 0x32;
 pub const T_NEWS_DELETE: u16 = 0x33;
 pub const T_KICK: u16 = 0x40;
 pub const T_BROADCAST: u16 = 0x41;
+pub const T_BAN: u16 = 0x42;
+pub const T_BAN_LIST: u16 = 0x43;
+pub const T_UNBAN: u16 = 0x44;
+pub const T_LOG_GET: u16 = 0x45;
 pub const T_XFER: u16 = 0x50;
 pub const T_TRK_REGISTER: u16 = 0x60;
 pub const T_TRK_LIST: u16 = 0x61;
@@ -52,6 +66,9 @@ pub const E_ROOM_JOIN: u16 = 0x10a;
 pub const E_ROOM_LEAVE: u16 = 0x10b;
 pub const E_ROOM_CHANGE: u16 = 0x10c;
 pub const E_ROOM_CLOSED: u16 = 0x10d;
+pub const E_VOICE: u16 = 0x10e;
+pub const E_MAIL: u16 = 0x10f;
+pub const E_ROOM_TOPIC: u16 = 0x110;
 
 // Fields.
 pub const F_TEXT: u16 = 1;
@@ -88,6 +105,14 @@ pub const F_HOST: u16 = 31;
 pub const F_SERVER: u16 = 32;
 pub const F_ACCOUNT: u16 = 33;
 pub const F_AVATAR: u16 = 34;
+pub const F_NEW_PASSWORD: u16 = 35;
+pub const F_AUDIO: u16 = 36;
+pub const F_LINE: u16 = 37;
+pub const F_BAN: u16 = 38;
+
+/// Set in a ROOM blob's member count when the room needs a password, and
+/// in an ACCOUNT blob's permissions when the account awaits approval.
+pub const FLAG_TOP: u32 = 0x8000_0000;
 
 /// ICON value meaning "this user has a picture; fetch it with AVATAR_GET".
 pub const ICON_CUSTOM: u16 = 0xffff;
