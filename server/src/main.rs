@@ -51,6 +51,8 @@ struct Config {
     tracker_password: String,
     /// Port used by `kodiakd tracker`.
     tracker_port: u16,
+    /// Let users show their own profile picture.
+    allow_pictures: bool,
 }
 
 impl Default for Config {
@@ -68,6 +70,7 @@ impl Default for Config {
             public_host: String::new(),
             tracker_password: String::new(),
             tracker_port: 10701,
+            allow_pictures: true,
         }
     }
 }
@@ -93,6 +96,7 @@ struct Post {
 struct Session {
     nick: String,
     icon: u16,
+    avatar: Option<Arc<Vec<u8>>>,
     perms: u32,
     tx: mpsc::Sender<Arc<Vec<u8>>>,
     kick: Arc<Notify>,
@@ -358,7 +362,12 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
     if nick.is_empty() {
         nick = if login.is_empty() { "guest".into() } else { login.clone() };
     }
-    let icon = first.get_u16(F_ICON).unwrap_or(0);
+    let avatar = first.get(F_AVATAR).filter(|a| st.cfg.allow_pictures && a.len() == AVATAR_BYTES).map(|a| Arc::new(a.to_vec()));
+    let icon = match (&avatar, first.get_u16(F_ICON).unwrap_or(0)) {
+        (Some(_), _) => ICON_CUSTOM,
+        (None, ICON_CUSTOM) => 0,
+        (None, i) => i,
+    };
     let (tx, mut rx) = mpsc::channel::<Arc<Vec<u8>>>(512);
     let kick = Arc::new(Notify::new());
 
@@ -369,7 +378,7 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
         } else {
             g.next_id += 1;
             let id = g.next_id;
-            let s = Session { nick: nick.clone(), icon, perms, tx: tx.clone(), kick: kick.clone() };
+            let s = Session { nick: nick.clone(), icon, avatar: avatar.clone(), perms, tx: tx.clone(), kick: kick.clone() };
             let ev = Msg::new(E_USER_JOIN, 0).bytes(F_USER, user_blob(id, &s));
             State::broadcast(&g, &ev, None, 0);
             g.users.insert(id, s);
@@ -447,8 +456,12 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             let mut g = st.inner.lock().unwrap();
             if let Some(s) = g.users.get_mut(&id) {
                 s.nick = nick;
-                if let Some(i) = m.get_u16(F_ICON) {
-                    s.icon = i;
+                match m.get_u16(F_ICON) {
+                    Some(ICON_CUSTOM) | None => {} // keep whatever picture or icon is set
+                    Some(i) => {
+                        s.icon = i; // choosing a built-in icon drops the picture
+                        s.avatar = None;
+                    }
                 }
             }
             if let Some(s) = g.users.get(&id) {
@@ -456,6 +469,41 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 State::broadcast(&g, &ev, None, 0);
             }
             Ok(ok)
+        }
+
+        T_SET_AVATAR => {
+            if !st.cfg.allow_pictures {
+                return deny("use a profile picture on this server");
+            }
+            let data = m.get(F_AVATAR).unwrap_or(&[]);
+            if !data.is_empty() && data.len() != AVATAR_BYTES {
+                return bad("A profile picture must be 32 by 32 pixels.");
+            }
+            let mut g = st.inner.lock().unwrap();
+            if let Some(s) = g.users.get_mut(&id) {
+                if data.is_empty() {
+                    s.avatar = None;
+                    if s.icon == ICON_CUSTOM {
+                        s.icon = 0;
+                    }
+                } else {
+                    s.avatar = Some(Arc::new(data.to_vec()));
+                    s.icon = ICON_CUSTOM;
+                }
+            }
+            if let Some(s) = g.users.get(&id) {
+                State::broadcast(&g, &Msg::new(E_USER_CHANGE, 0).bytes(F_USER, user_blob(id, s)), None, 0);
+            }
+            Ok(ok)
+        }
+
+        T_AVATAR_GET => {
+            let who = m.get_u32(F_USER_ID).unwrap_or(0);
+            let g = st.inner.lock().unwrap();
+            match g.users.get(&who).and_then(|s| s.avatar.clone()) {
+                Some(a) => Ok(ok.u32(F_USER_ID, who).bytes(F_AVATAR, a.as_ref().clone())),
+                None => Err((ERR_NOT_FOUND, "That user has no picture.".into())),
+            }
         }
 
         T_USER_LIST => {
@@ -1099,7 +1147,9 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
                     println!("kodiakd: {now}");
                     said = now;
                 }
-                tokio::time::sleep(Duration::from_secs(120)).await;
+                // announce every two minutes; try again sooner after a failure
+                let wait = if said.starts_with("listed") { 120 } else { 20 };
+                tokio::time::sleep(Duration::from_secs(wait)).await;
             }
         });
     }

@@ -34,9 +34,11 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 
 | Type | Name | Fields | Reply fields |
 |---|---|---|---|
-| 0x01 | LOGIN | VERSION, LOGIN, PASSWORD, NICK, ICON | VERSION, SERVER_NAME, MOTD, USER_ID, PERMS |
+| 0x01 | LOGIN | VERSION, LOGIN, PASSWORD, NICK, ICON, AVATAR (optional) | VERSION, SERVER_NAME, MOTD, USER_ID, PERMS |
 | 0x02 | SET_NICK | NICK, ICON | |
 | 0x03 | USER_LIST | | USER (repeated) |
+| 0x04 | SET_AVATAR | AVATAR (empty to remove) | |
+| 0x05 | AVATAR_GET | USER_ID | USER_ID, AVATAR |
 | 0x10 | CHAT_SEND | TEXT, EMOTE, ROOM_ID (absent or 0 = main chat) | |
 | 0x11 | PM_SEND | USER_ID, TEXT | |
 | 0x12 | ROOM_LIST | | ROOM (repeated) |
@@ -91,7 +93,7 @@ joins as a guest if the server allows it.
 | 2 | LOGIN | UTF-8 |
 | 3 | PASSWORD | UTF-8 |
 | 4 | NICK | UTF-8 |
-| 5 | ICON | u16: 0 none, 1 smiley, 2 heart, 3 star, 4 cat, 5 robot, 6 ghost, 7 bolt, 8 note, 9 diamond, 10 skull, 11 invader |
+| 5 | ICON | u16: 0 none, 1 smiley, 2 heart, 3 star, 4 cat, 5 robot, 6 ghost, 7 bolt, 8 note, 9 diamond, 10 skull, 11 invader, 0xFFFF own picture (fetch it with AVATAR_GET) |
 | 6 | USER_ID | u32 |
 | 7 | PERMS | u32 bit mask |
 | 8 | SERVER_NAME | UTF-8 |
@@ -120,6 +122,7 @@ joins as a guest if the server allows it.
 | 31 | HOST | ASCII host name or address |
 | 32 | SERVER | u16 port, u32 users, u16 host length, host, u16 name length, name, description |
 | 33 | ACCOUNT | u32 perms, login |
+| 34 | AVATAR | exactly 4096 bytes: 32 x 32 pixels, RGBA, row by row |
 
 Error codes: 1 bad request, 2 authentication, 3 denied, 4 not found,
 5 already exists, 6 full, 7 internal.
@@ -138,6 +141,15 @@ Error codes: 1 bad request, 2 authentication, 3 denied, 4 not found,
 
 Defaults: guest = 69 (chat, download, read news); user = 2271; admin = 8191.
 Joining a room needs only the chat permission.
+
+## Profile pictures
+
+A user with a picture has ICON 0xFFFF in their USER blob. Pictures are not
+sent with the user list; a client asks for each one with AVATAR_GET when it
+wants to draw it. Setting or removing a picture sends USER_CHANGE to
+everyone, which is the cue to fetch it again. Choosing a built-in icon with
+SET_NICK removes the picture. The server keeps pictures only while the user
+is connected.
 
 ## File transfers
 

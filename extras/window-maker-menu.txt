@@ -14,7 +14,8 @@ Property-list menu (~/GNUstep/Defaults/WMRootMenu), add inside a submenu:
 Docking
 -------
 
-Start kodiak, then drag its application icon onto the dock. Right-click the
+Start kodiak. Its application icon and the wmkodiak tile both appear in the
+icon area; drag the application icon onto the dock. Right-click the
 docked icon, choose Settings, and tick "Start when Window Maker is started"
 if you want it at login. Do the same with wmkodiak (drag it by its edge).
 

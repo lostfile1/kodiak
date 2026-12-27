@@ -158,6 +158,39 @@ static void read_status(void)
         st.connected = st.unread = st.transfers = 0;
 }
 
+/* Only one tile per session: a second copy leaves quietly. */
+static int already_running(void)
+{
+    char path[300], comm[64] = "", proc[64];
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    int pid = 0;
+    if (rt && *rt)
+        snprintf(path, sizeof path, "%s/wmkodiak.pid", rt);
+    else
+        snprintf(path, sizeof path, "/tmp/wmkodiak-%d.pid", (int)getuid());
+    FILE *f = fopen(path, "r");
+    if (f) {
+        if (fscanf(f, "%d", &pid) != 1)
+            pid = 0;
+        fclose(f);
+    }
+    if (pid > 1 && pid != (int)getpid() && kill(pid, 0) == 0) {
+        snprintf(proc, sizeof proc, "/proc/%d/comm", pid);
+        if ((f = fopen(proc, "r"))) {
+            if (!fgets(comm, sizeof comm, f))
+                comm[0] = 0;
+            fclose(f);
+        }
+        if (!strncmp(comm, "wmkodiak", 8))
+            return 1;
+    }
+    if ((f = fopen(path, "w"))) {
+        fprintf(f, "%d\n", (int)getpid());
+        fclose(f);
+    }
+    return 0;
+}
+
 static void activate(void)
 {
     read_status();
@@ -166,7 +199,21 @@ static void activate(void)
         return;
     }
     if (fork() == 0) {
+        /* look next to this program first (installed, or the source tree), then in PATH */
+        char exe[1024], path[1100];
+        ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
         setsid();
+        if (n > 0) {
+            exe[n] = 0;
+            char *slash = strrchr(exe, '/');
+            if (slash) {
+                *slash = 0;
+                snprintf(path, sizeof path, "%s/kodiak", exe);
+                execl(path, "kodiak", (char *)NULL);
+                snprintf(path, sizeof path, "%s/../client/kodiak", exe);
+                execl(path, "kodiak", (char *)NULL);
+            }
+        }
         execlp("kodiak", "kodiak", (char *)NULL);
         _exit(127);
     }
@@ -183,6 +230,10 @@ int main(int argc, char **argv)
     if (!dpy) {
         fprintf(stderr, "wmkodiak: cannot open the X display\n");
         return 1;
+    }
+    if (already_running()) {
+        XCloseDisplay(dpy);
+        return 0;
     }
     signal(SIGCHLD, SIG_IGN);
     int scr = DefaultScreen(dpy);

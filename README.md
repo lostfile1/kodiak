@@ -53,7 +53,8 @@ Accounts: once you have one administrator, manage the rest from the client
 what each account may do. The command line still works while the server is
 stopped: `kodiakd user list | add NAME [--admin] [--perms N] | passwd NAME |
 perms NAME N | del NAME`. Guests (no login) can chat, join rooms, download and
-read news; turn them off with `allow_guest = false`.
+read news; turn them off with `allow_guest = false`. `allow_pictures = false`
+stops everyone from showing their own profile picture.
 
 ## Trackers
 
@@ -84,8 +85,10 @@ entry as `"host:port#FINGERPRINT"`.
 * **Rooms**: "Rooms..." lists the rooms on the server. Join one or make your
   own; each room opens in its own window, and closing it leaves the room. A
   room disappears when the last person leaves.
-* **Profile** (in the menu): your nickname and one of eleven little icons
-  shown next to your name.
+* **Profile** (in the menu): your nickname, and either one of eleven little
+  icons or your own picture (PNG, JPEG, GIF, WebP and more). The picture is
+  cropped square and shrunk to 32 by 32 before it is sent; lists show it
+  next to your name.
 * **Find Servers** ("Find..." in the connect window): ask a tracker which
   servers are up and pick one.
 * **Files**: double-click folders to enter, files to download. Select a
@@ -111,7 +114,10 @@ never saved.
   set, so they never take the keyboard away from what you are typing.
 * **wmkodiak**, a 64x64 dockapp for the dock or clip: online lamp, users,
   unread messages, transfers and a progress bar. Double-click to bring Kodiak
-  forward, or to start it.
+  forward, or to start it. Kodiak starts it for you; it is a separate small
+  program, so it also works on its own if you dock it. To stop Kodiak
+  starting it, run `kodiak -D` or put `DockApp = NO;` in
+  `~/GNUstep/Defaults/Kodiak`.
 * `WM_COMMAND` and `WM_CLASS` are set, so docking and "start at login" work.
 
 See `extras/window-maker-menu.txt` for root menu entries and docking tips.
@@ -137,14 +143,15 @@ With a server running locally and an `admin` account:
 
     KTEST_PASSWORD=... make test
 
-runs more than 50 checks (run it with nobody else connected) covering
+runs 60 checks (run it with nobody else connected) covering
 login, chat, rooms, private messages, permissions, upload, resumed download,
 path escapes, forged tickets, news, account management and kicking. Give a
 tracker port as a third argument to `tests/ktest` to check the tracker too.
 
 ## Not there yet
 
-* Icons are a built-in set; you cannot upload your own picture.
+* Profile pictures are small (32 by 32) and are not kept by the server
+  between sessions; your client sends yours each time you log in.
 * Rooms are open to everyone on the server (no private or password rooms).
 * Permission changes reach a logged-in user the next time they connect.
 * Users cannot change their own password; an administrator sets it.

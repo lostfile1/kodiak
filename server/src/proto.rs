@@ -9,6 +9,8 @@ pub const MAX_INBOUND_FRAME: usize = 256 * 1024;
 pub const T_LOGIN: u16 = 0x01;
 pub const T_SET_NICK: u16 = 0x02;
 pub const T_USER_LIST: u16 = 0x03;
+pub const T_SET_AVATAR: u16 = 0x04;
+pub const T_AVATAR_GET: u16 = 0x05;
 pub const T_CHAT_SEND: u16 = 0x10;
 pub const T_PM_SEND: u16 = 0x11;
 pub const T_ROOM_LIST: u16 = 0x12;
@@ -85,6 +87,12 @@ pub const F_COUNT: u16 = 30;
 pub const F_HOST: u16 = 31;
 pub const F_SERVER: u16 = 32;
 pub const F_ACCOUNT: u16 = 33;
+pub const F_AVATAR: u16 = 34;
+
+/// ICON value meaning "this user has a picture; fetch it with AVATAR_GET".
+pub const ICON_CUSTOM: u16 = 0xffff;
+/// A profile picture is 32x32 RGBA, uncompressed.
+pub const AVATAR_BYTES: usize = 32 * 32 * 4;
 
 // Error codes.
 pub const ERR_BAD_REQUEST: u16 = 1;

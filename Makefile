@@ -1,7 +1,8 @@
 # Kodiak: server (Rust), client (C + WINGs), dockapp (C + Xlib)
 PREFIX ?= /usr/local
 
-all: server client dockapp
+# client and dockapp first, so a machine without Rust still gets them
+all: client dockapp server
 
 server:
 	cd server && cargo build --release

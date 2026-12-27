@@ -165,6 +165,23 @@ int main(int argc, char **argv)
       while (msg_next(&m, &pos, &id, &d, &l)) left += id == F_POST && l >= 8 && (rd32(d) == pid || rd32(d + 4) == pid); }
     CHECK(left == 0, "thread and reply are gone");
 
+    /* profile pictures */
+    { uint8_t pic[AVATAR_BYTES]; for (int i = 0; i < AVATAR_BYTES; i++) pic[i] = (uint8_t)(i * 7);
+      msg_begin(&b, T_SET_AVATAR, 55); msg_put(&b, F_AVATAR, pic, 100);
+      CHECK(!call(a, &b, 55, &st, &m) && m.type == T_ERROR, "wrong-sized picture is refused");
+      msg_begin(&b, T_SET_AVATAR, 56); msg_put(&b, F_AVATAR, pic, AVATAR_BYTES);
+      CHECK(!call(a, &b, 56, &st, &m) && m.type == (T_SET_AVATAR | T_OK), "set a profile picture");
+      msg_begin(&b, T_AVATAR_GET, 57); msg_u32(&b, F_USER_ID, 0); size_t l = 0; const uint8_t *got;
+      /* Alice's id: ask the user list */
+      msg_begin(&b, T_USER_LIST, 58); call(g, &b, 58, &st2, &m2);
+      uint32_t aid = 0; { size_t pos = 0, l2; uint16_t id; const uint8_t *d;
+        while (msg_next(&m2, &pos, &id, &d, &l2)) if (id == F_USER && l2 >= 10 && rd16(d + 4) == ICON_CUSTOM) aid = rd32(d); }
+      CHECK(aid != 0, "user list marks who has a picture");
+      msg_begin(&b, T_AVATAR_GET, 59); msg_u32(&b, F_USER_ID, aid);
+      CHECK(!call(g, &b, 59, &st2, &m2) && (got = msg_get(&m2, F_AVATAR, &l)) && l == AVATAR_BYTES && !memcmp(got, pic, l), "others can fetch the picture intact");
+      msg_begin(&b, T_SET_AVATAR, 54); msg_put(&b, F_AVATAR, pic, 0);
+      CHECK(!call(a, &b, 54, &st, &m) && m.type == (T_SET_AVATAR | T_OK), "remove the picture"); }
+
     /* rooms */
     msg_begin(&b, T_ROOM_CREATE, 60); msg_str(&b, F_NAME, "Test Room");
     CHECK(!call(a, &b, 60, &st, &m) && msg_get_u32(&m, F_ROOM_ID, &v), "create room");

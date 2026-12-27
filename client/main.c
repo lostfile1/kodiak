@@ -8,6 +8,7 @@
  */
 #include <WINGs/WINGs.h>
 #include <WMaker.h>
+#include <wraster.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <errno.h>
@@ -17,18 +18,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include "knet.h"
 
-#define KODIAK_VERSION "0.2.0"
+#define KODIAK_VERSION "0.3.0"
 
 enum { TAB_CHAT, TAB_FILES, TAB_NEWS, TAB_XFERS };
 enum { K_NONE, K_USERS, K_FILES, K_DL, K_UL, K_RELOAD_FILES, K_NEWS, K_NEWSGET,
-       K_WALK, K_ROOMS, K_ROOMJOIN, K_ROOMCREATE, K_ACCTS, K_RELOAD_ACCTS };
+       K_WALK, K_ROOMS, K_ROOMJOIN, K_ROOMCREATE, K_ACCTS, K_RELOAD_ACCTS, K_AVATAR };
 
-typedef struct { uint32_t id, perms; uint16_t icon; char nick[100]; } User;
+typedef struct {
+    uint32_t id, perms;
+    uint16_t icon;
+    char nick[100];
+    WMPixmap *av;       /* their profile picture, once fetched */
+    int av_asked;
+} User;
 typedef struct { int dir; uint64_t size, mtime; char name[256]; } File;
 typedef struct { uint32_t id, parent; uint64_t time; int depth; char author[64]; char subject[200]; } Post;
 typedef struct { uint32_t txn; int kind; char *a, *b; uint64_t n; } Pending;
@@ -108,7 +117,10 @@ static struct {
     WMWindow *pwin;
     WMTextField *pnick;
     WMPopUpButton *picon;
+    WMLabel *ppreview;
     int icon;
+    uint8_t pic[AVATAR_BYTES], ed_pic[AVATAR_BYTES];    /* own picture: saved, and being edited */
+    int has_pic, ed_has, av_pending;
 
     /* folder downloads: folders still to be listed */
     Walk *walks; int nwalks, walking;
@@ -152,6 +164,7 @@ static void show_connect(WMWidget *w, void *d);
 static WMButton *button(WMWidget *parent, const char *text, WMAction *act);
 static int check_fingerprint(const char *host, int port, const uint8_t *fp);
 static void pump_queue(void);
+static void fetch_avatars(void);
 static void walk_next(void);
 static void fill_xfers(void);
 static void rooms_refresh(void);
@@ -563,6 +576,7 @@ static void fill_users(void)
     WMClearList(A.users);
     for (int i = 0; i < A.nu; i++)
         WMAddListItem(A.users, A.u[i].nick);
+    fetch_avatars();
     update_status();
 }
 
@@ -601,6 +615,45 @@ static void draw_icon(Drawable d, int x, int y, int icon)
     XSetForeground(A.dpy, gc, WMColorPixel(A.black));
 }
 
+/* Profile pictures travel as 32x32 RGBA. Lists show them at half size. */
+static WMPixmap *avatar_pixmap(const uint8_t *rgba, int size)
+{
+    RImage *img = RCreateImage(AVATAR_SIZE, AVATAR_SIZE, True), *use = img;
+    if (!img)
+        return NULL;
+    memcpy(img->data, rgba, AVATAR_BYTES);
+    if (size != AVATAR_SIZE && (use = RSmoothScaleImage(img, size, size)) == NULL)
+        use = img;
+    WMPixmap *p = WMCreatePixmapFromRImage(A.scr, use, 128);
+    if (use != img)
+        RReleaseImage(use);
+    RReleaseImage(img);
+    return p;
+}
+
+static void user_release(User *u)
+{
+    if (u->av)
+        WMReleasePixmap(u->av);
+    u->av = NULL;
+    u->av_asked = 0;
+}
+
+/* Ask for the pictures we do not have yet, a few at a time. */
+static void fetch_avatars(void)
+{
+    for (int i = 0; i < A.nu && A.av_pending < 8 && A.conn; i++) {
+        User *u = &A.u[i];
+        if (u->icon != ICON_CUSTOM || u->av || u->av_asked)
+            continue;
+        begin(T_AVATAR_GET);
+        msg_u32(&rq, F_USER_ID, u->id);
+        submit(K_AVATAR, NULL, NULL, u->id);
+        u->av_asked = 1;
+        A.av_pending++;
+    }
+}
+
 /* One row of a user list: icon (or role dot), then the nickname. Admins
  * are shown in red, guests in grey, and your own name in bold. */
 static void paint_user(User *u, Drawable d, int state, WMRect *r)
@@ -609,7 +662,9 @@ static void paint_user(User *u, Drawable d, int state, WMRect *r)
     if (!u)
         return;
     int admin = (u->perms & P_KICK) != 0, guest = !(u->perms & P_PM);
-    if (u->icon >= 1 && u->icon < NICONS)
+    if (u->av)
+        WMDrawPixmap(u->av, d, r->pos.x + 2, r->pos.y + (r->size.height - 16) / 2);
+    else if (u->icon >= 1 && u->icon < NICONS)
         draw_icon(d, r->pos.x + 4, r->pos.y + (r->size.height - 12) / 2, u->icon);
     else
         XFillArc(A.dpy, d, WMColorGC(admin ? A.red : guest ? A.dark : A.green),
@@ -2073,6 +2128,107 @@ static void profile_close(WMWidget *w, void *d)
     }
 }
 
+/* The picture is kept, already scaled, in ~/GNUstep/Library/Kodiak. */
+static void pic_path(char *out, size_t len, int make_dir)
+{
+    snprintf(out, len, "%s/Library/Kodiak", wusergnusteppath());
+    if (make_dir) {
+        char parent[1024];
+        snprintf(parent, sizeof parent, "%s/Library", wusergnusteppath());
+        mkdir(parent, 0755);
+        mkdir(out, 0755);
+    }
+    snprintf(out + strlen(out), len - strlen(out), "/picture.rgba");
+}
+
+static void pic_load(void)
+{
+    char path[1100];
+    pic_path(path, sizeof path, 0);
+    FILE *f = fopen(path, "rb");
+    A.has_pic = f && fread(A.pic, 1, AVATAR_BYTES, f) == AVATAR_BYTES;
+    if (f)
+        fclose(f);
+}
+
+static void pic_store(void)
+{
+    char path[1100];
+    pic_path(path, sizeof path, 1);
+    if (!A.has_pic) {
+        unlink(path);
+        return;
+    }
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fwrite(A.pic, 1, AVATAR_BYTES, f);
+        fclose(f);
+    }
+}
+
+static void profile_preview(void)
+{
+    WMPixmap *p = A.ed_has ? avatar_pixmap(A.ed_pic, AVATAR_SIZE) : NULL;
+    WMSetLabelImage(A.ppreview, p);
+    if (p)
+        WMReleasePixmap(p);
+    WMSetPopUpButtonEnabled(A.picon, !A.ed_has);     /* a picture takes the icon's place */
+    WMRedisplayWidget(A.ppreview);
+}
+
+/* Any image Window Maker can read. It is cropped to a centred square and
+ * scaled down to 32 by 32; only that small copy ever leaves this computer. */
+static void profile_pick(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    char msg[300];
+    struct stat sb;
+    WMOpenPanel *panel = WMGetOpenPanel(A.scr);
+    WMSetFilePanelCanChooseDirectories(panel, False);
+    WMSetFilePanelCanChooseFiles(panel, True);
+    if (!WMRunModalFilePanelForDirectory(panel, A.pwin, getenv("HOME"), "Choose a picture", NULL))
+        return;
+    char *path = WMGetFilePanelFileName(panel);
+    if (!path)
+        return;
+    RImage *img = NULL, *sq = NULL, *sm = NULL;
+    if (stat(path, &sb) || !S_ISREG(sb.st_mode) || sb.st_size > 64 * 1024 * 1024)
+        snprintf(msg, sizeof msg, "That is not a picture file Kodiak can use.");
+    else if (!(img = RLoadImage(WMScreenRContext(A.scr), path, 0)))
+        snprintf(msg, sizeof msg, "Could not read that picture: %s", RMessageForError(RErrorCode));
+    else {
+        int side = img->width < img->height ? img->width : img->height;
+        sq = RGetSubImage(img, (img->width - side) / 2, (img->height - side) / 2, side, side);
+        sm = sq ? RSmoothScaleImage(sq, AVATAR_SIZE, AVATAR_SIZE) : NULL;
+        if (!sm)
+            snprintf(msg, sizeof msg, "Could not scale that picture.");
+    }
+    if (sm) {
+        int step = sm->format == RRGBAFormat ? 4 : 3;
+        for (int i = 0; i < AVATAR_SIZE * AVATAR_SIZE; i++) {
+            memcpy(A.ed_pic + i * 4, sm->data + i * step, 3);
+            A.ed_pic[i * 4 + 3] = step == 4 ? sm->data[i * 4 + 3] : 255;
+        }
+        A.ed_has = 1;
+        profile_preview();
+    } else
+        WMRunAlertPanel(A.scr, A.pwin, "Profile", msg, "OK", NULL, NULL);
+    if (sm)
+        RReleaseImage(sm);
+    if (sq)
+        RReleaseImage(sq);
+    if (img)
+        RReleaseImage(img);
+    wfree(path);
+}
+
+static void profile_unpick(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    A.ed_has = 0;
+    profile_preview();
+}
+
 static void profile_save(WMWidget *w, void *d)
 {
     (void)w; (void)d;
@@ -2083,15 +2239,24 @@ static void profile_save(WMWidget *w, void *d)
         wfree(nick);
         return;
     }
+    int had_pic = A.has_pic;
     A.icon = icon >= 0 && icon < NICONS ? icon : 0;
+    A.has_pic = A.ed_has;
+    memcpy(A.pic, A.ed_pic, AVATAR_BYTES);
+    pic_store();
     WMSetUDStringForKey(A.ud, nick, "Nickname");
     WMSetUDIntegerForKey(A.ud, A.icon, "Icon");
     WMSynchronizeUserDefaults(A.ud);
     if (A.conn) {
         begin(T_SET_NICK);
         msg_str(&rq, F_NICK, nick);
-        msg_u16(&rq, F_ICON, (uint16_t)A.icon);
+        msg_u16(&rq, F_ICON, A.has_pic ? ICON_CUSTOM : (uint16_t)A.icon);
         submit(K_NONE, NULL, NULL, 0);
+        if (A.has_pic || had_pic) {
+            begin(T_SET_AVATAR);
+            msg_put(&rq, F_AVATAR, A.pic, A.has_pic ? AVATAR_BYTES : 0);
+            submit(K_NONE, NULL, NULL, 0);
+        }
         snprintf(A.nick, sizeof A.nick, "%s", nick);
         update_status();
     }
@@ -2107,13 +2272,15 @@ static void show_profile(WMWidget *w, void *d)
         return;
     }
     char *nick = WMGetUDStringForKey(A.ud, "Nickname");
+    A.ed_has = A.has_pic;
+    memcpy(A.ed_pic, A.pic, AVATAR_BYTES);
     A.pwin = WMCreateWindowWithStyle(A.scr, "profile", WMTitledWindowMask | WMClosableWindowMask);
     WMSetWindowTitle(A.pwin, "Profile");
-    WMResizeWidget(A.pwin, 320, 126);
+    WMResizeWidget(A.pwin, 330, 186);
     WMSetWindowCloseAction(A.pwin, profile_close, NULL);
     WMSetLabelTextAlignment(label(A.pwin, "Nickname:", 8, 16, 76, NULL), WARight);
     A.pnick = WMCreateTextField(A.pwin);
-    place(A.pnick, 90, 12, 218, 24);
+    place(A.pnick, 90, 12, 228, 24);
     WMSetTextFieldText(A.pnick, A.conn ? A.nick : (nick ? nick : ""));
     WMSetLabelTextAlignment(label(A.pwin, "Icon:", 8, 48, 76, NULL), WARight);
     A.picon = WMCreatePopUpButton(A.pwin);
@@ -2121,9 +2288,18 @@ static void show_profile(WMWidget *w, void *d)
     for (int i = 0; i < NICONS; i++)
         WMAddPopUpButtonItem(A.picon, icons[i].name);
     WMSetPopUpButtonSelectedItem(A.picon, A.icon);
-    place(button(A.pwin, "Save", profile_save), 222, 88, 86, 26);
-    place(button(A.pwin, "Cancel", profile_close), 128, 88, 86, 26);
+    WMSetLabelTextAlignment(label(A.pwin, "Picture:", 8, 90, 76, NULL), WARight);
+    A.ppreview = WMCreateLabel(A.pwin);
+    place(A.ppreview, 90, 78, 40, 40);
+    WMSetLabelRelief(A.ppreview, WRSunken);
+    WMSetLabelImagePosition(A.ppreview, WIPImageOnly);
+    place(button(A.pwin, "Choose...", profile_pick), 140, 84, 92, 26);
+    place(button(A.pwin, "Remove", profile_unpick), 240, 84, 78, 26);
+    WMSetLabelTextColor(label(A.pwin, "Your own picture is shown instead of the icon.", 90, 122, 232, A.small), A.dark);
+    place(button(A.pwin, "Save", profile_save), 232, 148, 86, 26);
+    place(button(A.pwin, "Cancel", profile_close), 138, 148, 86, 26);
     show_window(A.pwin);
+    profile_preview();
     WMSetFocusToWidget(A.pnick);
 }
 
@@ -2146,6 +2322,8 @@ static void got_users(const Msg *m)
     size_t pos = 0, l;
     uint16_t id;
     const uint8_t *d;
+    for (int i = 0; i < A.nu; i++)
+        user_release(&A.u[i]);
     A.nu = 0;
     while (msg_next(m, &pos, &id, &d, &l))
         if (id == F_USER && l >= 10) {
@@ -2274,6 +2452,10 @@ static void on_reply(const Msg *m, Pending *p)
             update_status();
         } else if (p->kind == K_WALK)
             walk_reply(NULL, p->a, p->b, (int)p->n);
+        else if (p->kind == K_AVATAR) {
+            A.av_pending -= A.av_pending > 0;
+            fetch_avatars();
+        }
         else
             alert("%s", *t ? t : "The server refused that request.");
         free(t);
@@ -2311,6 +2493,20 @@ static void on_reply(const Msg *m, Pending *p)
         uint32_t rid = 0;
         if (msg_get_u32(m, F_ROOM_ID, &rid))
             room_join(rid);
+        break;
+    }
+    case K_AVATAR: {
+        size_t l;
+        const uint8_t *px32 = msg_get(m, F_AVATAR, &l);
+        User *u = find_user((uint32_t)p->n);
+        A.av_pending -= A.av_pending > 0;
+        if (u && px32 && l == AVATAR_BYTES && !u->av) {
+            u->av = avatar_pixmap(px32, 16);
+            WMRedisplayWidget(A.users);
+            for (Room *r = A.rooms; r; r = r->next)
+                WMRedisplayWidget(r->list);
+        }
+        fetch_avatars();
         break;
     }
     case K_ACCTS: got_accounts(m); break;
@@ -2391,6 +2587,7 @@ static void on_frame(const Msg *m, void *ud)
             if ((old = find_user(u.id))) {
                 if (strcmp(old->nick, u.nick))
                     chat_note("%s is now known as %s", old->nick, u.nick);
+                user_release(old);          /* their picture may have changed */
                 *old = u;
             } else {
                 A.u = realloc(A.u, sizeof(User) * (A.nu + 1));
@@ -2406,6 +2603,7 @@ static void on_frame(const Msg *m, void *ud)
         for (int i = 0; i < A.nu; i++)
             if (A.u[i].id == uid) {
                 chat_note("%s left", A.u[i].nick);
+                user_release(&A.u[i]);
                 memmove(&A.u[i], &A.u[i + 1], sizeof(User) * (A.nu - i - 1));
                 A.nu--;
                 break;
@@ -2522,6 +2720,9 @@ static void disconnect(const char *why)
             A.x[i]->state = XF_FAIL;
         }
     WMRedisplayWidget(A.xlist);
+    for (int i = 0; i < A.nu; i++)
+        user_release(&A.u[i]);
+    A.av_pending = 0;
     A.nu = A.nf = A.np = 0;
     A.cwd[0] = 0;
     A.shown_post = 0;
@@ -2610,7 +2811,9 @@ static int do_connect(const char *host, int port, const char *login, const char 
     msg_str(&b, F_LOGIN, login);
     msg_str(&b, F_PASSWORD, pass);
     msg_str(&b, F_NICK, nick);
-    msg_u16(&b, F_ICON, (uint16_t)A.icon);
+    msg_u16(&b, F_ICON, A.has_pic ? ICON_CUSTOM : (uint16_t)A.icon);
+    if (A.has_pic)
+        msg_put(&b, F_AVATAR, A.pic, AVATAR_BYTES);
     msg_end(&b);
     int rc = conn_send(c, &b) || conn_read_frame(c, &store, &m);
     buf_free(&b);
@@ -3181,6 +3384,40 @@ static void raise_event(int fd, int mask, void *data)
     XFlush(A.dpy);
 }
 
+/* Start the wmkodiak dockapp so its tile is there without being asked for.
+ * It looks next to this program first (an installed copy, or the source
+ * tree), then in PATH. wmkodiak itself refuses to run twice. */
+static void start_dockapp(void)
+{
+    char exe[1024], a[1100], b[1100];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    a[0] = b[0] = 0;
+    if (n > 0) {
+        exe[n] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            snprintf(a, sizeof a, "%s/wmkodiak", exe);
+            snprintf(b, sizeof b, "%s/../dockapp/wmkodiak", exe);
+        }
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (fork() == 0) {              /* detached: not our child, not our problem */
+            setsid();
+            if (*a)
+                execl(a, "wmkodiak", (char *)NULL);
+            if (*b)
+                execl(b, "wmkodiak", (char *)NULL);
+            execlp("wmkodiak", "wmkodiak", (char *)NULL);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (pid > 0)
+        waitpid(pid, NULL, 0);
+}
+
 struct Auto { char host[256], nick[100]; int port; };
 
 static void auto_connect(void *data)
@@ -3196,6 +3433,7 @@ static void usage(void)
          "usage: kodiak [options] [host[:port]]\n\n"
          "  -l LOGIN   account name (leave out to join as a guest)\n"
          "  -n NICK    nickname\n"
+         "  -D         do not start the wmkodiak dockapp\n"
          "  -h         this help\n\n"
          "With a host and no -l, Kodiak connects as a guest straight away.\n"
          "With -l, the connect window opens so you can type the password.");
@@ -3204,6 +3442,7 @@ static void usage(void)
 int main(int argc, char **argv)
 {
     const char *host = NULL, *login = "", *nick = NULL;
+    int dockapp = 1;
     char hostbuf[256];
     int port = K_DEFAULT_PORT;
 
@@ -3213,6 +3452,8 @@ int main(int argc, char **argv)
             login = argv[++i];
         else if (!strcmp(argv[i], "-n") && i + 1 < argc)
             nick = argv[++i];
+        else if (!strcmp(argv[i], "-D"))
+            dockapp = 0;
         else if (argv[i][0] == '-') {
             usage();
             return strcmp(argv[i], "-h") != 0;
@@ -3265,6 +3506,10 @@ int main(int argc, char **argv)
     }
     signal(SIGUSR1, on_sigusr1);
 
+    char *wants = WMGetUDStringForKey(A.ud, "DockApp");     /* DockApp = NO; in the defaults turns it off for good */
+    if (dockapp && !(wants && (!strcasecmp(wants, "NO") || !strcmp(wants, "0"))))
+        start_dockapp();
+    pic_load();
     A.icon = WMGetUDIntegerForKey(A.ud, "Icon");
     if (A.icon < 0 || A.icon >= NICONS)
         A.icon = 0;
