@@ -77,7 +77,7 @@ int main(int argc, char **argv)
 
     Conn *a = login(host, port, "admin", pw, "Alice", &m, &st);
     CHECK(a && m.type == (T_LOGIN | T_OK), "admin login");
-    CHECK(msg_get_u32(&m, F_PERMS, &v) && v == 0x7ff, "admin has all permissions");
+    CHECK(msg_get_u32(&m, F_PERMS, &v) && v == P_ADMIN, "admin has all permissions");
     Conn *g = login(host, port, "", "", "Gus", &m2, &st2);
     CHECK(g && m2.type == (T_LOGIN | T_OK), "guest login");
     uint32_t gid = 0; msg_get_u32(&m2, F_USER_ID, &gid);
@@ -164,6 +164,51 @@ int main(int argc, char **argv)
     { size_t pos = 0, l; uint16_t id; const uint8_t *d;
       while (msg_next(&m, &pos, &id, &d, &l)) left += id == F_POST && l >= 8 && (rd32(d) == pid || rd32(d + 4) == pid); }
     CHECK(left == 0, "thread and reply are gone");
+
+    /* rooms */
+    msg_begin(&b, T_ROOM_CREATE, 60); msg_str(&b, F_NAME, "Test Room");
+    CHECK(!call(a, &b, 60, &st, &m) && msg_get_u32(&m, F_ROOM_ID, &v), "create room");
+    uint32_t rid = v;
+    msg_begin(&b, T_ROOM_CREATE, 61); msg_str(&b, F_NAME, "x");
+    CHECK(!call(g, &b, 61, &st2, &m2) && m2.type == T_ERROR, "guest may not create rooms");
+    msg_begin(&b, T_CHAT_SEND, 62); msg_u32(&b, F_ROOM_ID, rid); msg_str(&b, F_TEXT, "nope");
+    CHECK(!call(g, &b, 62, &st2, &m2) && m2.type == T_ERROR, "cannot talk in a room without joining");
+    msg_begin(&b, T_ROOM_JOIN, 63); msg_u32(&b, F_ROOM_ID, rid);
+    CHECK(!call(g, &b, 63, &st2, &m2) && m2.type == (T_ROOM_JOIN | T_OK), "join room");
+    n = 0; { size_t pos = 0, l; uint16_t id; const uint8_t *d; while (msg_next(&m2, &pos, &id, &d, &l)) n += id == F_USER_ID; }
+    CHECK(n == 2, "room has two members");
+    msg_begin(&b, T_CHAT_SEND, 64); msg_u32(&b, F_ROOM_ID, rid); msg_str(&b, F_TEXT, "room talk");
+    CHECK(!call(a, &b, 64, &st, &m) && m.type == (T_CHAT_SEND | T_OK), "room chat send");
+    CHECK(!wait_event(g, E_CHAT, &st2, &m2) && msg_get_u32(&m2, F_ROOM_ID, &v) && v == rid, "room chat arrives tagged with the room");
+    msg_begin(&b, T_ROOM_LEAVE, 65); msg_u32(&b, F_ROOM_ID, rid); call(g, &b, 65, &st2, &m2);
+    msg_begin(&b, T_ROOM_LEAVE, 66); msg_u32(&b, F_ROOM_ID, rid); call(a, &b, 66, &st, &m);
+    msg_begin(&b, T_ROOM_LIST, 67);
+    CHECK(!call(a, &b, 67, &st, &m) && !msg_get(&m, F_ROOM, NULL), "an empty room closes");
+
+    /* accounts */
+    msg_begin(&b, T_ACCT_SET, 70); msg_str(&b, F_LOGIN, "ktest-temp"); msg_str(&b, F_PASSWORD, "temp-pass-5678"); msg_u32(&b, F_PERMS, P_USER);
+    CHECK(!call(a, &b, 70, &st, &m) && m.type == (T_ACCT_SET | T_OK), "admin creates an account");
+    msg_begin(&b, T_ACCT_LIST, 71);
+    CHECK(!call(g, &b, 71, &st2, &m2) && m2.type == T_ERROR, "guest may not list accounts");
+    { Buf s3 = {0}; Msg m3; Conn *t2 = login(host, port, "ktest-temp", "temp-pass-5678", "Temp", &m3, &s3);
+      CHECK(t2 && m3.type == (T_LOGIN | T_OK) && msg_get_u32(&m3, F_PERMS, &v) && v == P_USER, "new account can log in");
+      conn_close(t2); }
+    msg_begin(&b, T_ACCT_DELETE, 72); msg_str(&b, F_LOGIN, "admin");
+    CHECK(!call(a, &b, 72, &st, &m) && m.type == T_ERROR, "cannot delete your own account");
+    msg_begin(&b, T_ACCT_DELETE, 73); msg_str(&b, F_LOGIN, "ktest-temp");
+    CHECK(!call(a, &b, 73, &st, &m) && m.type == (T_ACCT_DELETE | T_OK), "admin deletes the account");
+    { Buf s3 = {0}; Msg m3; Conn *t2 = login(host, port, "ktest-temp", "temp-pass-5678", "Temp", &m3, &s3);
+      CHECK(t2 && m3.type == T_ERROR, "deleted account cannot log in"); conn_close(t2); }
+
+    /* tracker, if one is given as the third argument */
+    if (argc > 3) {
+        char err[100]; Buf s3 = {0}; Msg m3; Conn *t = conn_open(host, atoi(argv[3]), err, sizeof err);
+        msg_begin(&b, T_TRK_LIST, 1); msg_end(&b);
+        CHECK(t && !conn_send(t, &b) && !conn_read_frame(t, &s3, &m3) && m3.type == (T_TRK_LIST | T_OK), "tracker answers");
+        size_t l = 0; const uint8_t *e2 = t ? msg_get(&m3, F_SERVER, &l) : NULL;
+        CHECK(e2 && l > 10 && rd16(e2) == port, "tracker lists this server");
+        conn_close(t);
+    }
 
     msg_begin(&b, T_KICK, 50); msg_u32(&b, F_USER_ID, gid);
     CHECK(!call(a, &b, 50, &st, &m) && m.type == (T_KICK | T_OK), "kick");

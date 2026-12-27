@@ -37,8 +37,12 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 | 0x01 | LOGIN | VERSION, LOGIN, PASSWORD, NICK, ICON | VERSION, SERVER_NAME, MOTD, USER_ID, PERMS |
 | 0x02 | SET_NICK | NICK, ICON | |
 | 0x03 | USER_LIST | | USER (repeated) |
-| 0x10 | CHAT_SEND | TEXT, EMOTE | |
+| 0x10 | CHAT_SEND | TEXT, EMOTE, ROOM_ID (absent or 0 = main chat) | |
 | 0x11 | PM_SEND | USER_ID, TEXT | |
+| 0x12 | ROOM_LIST | | ROOM (repeated) |
+| 0x13 | ROOM_CREATE | NAME | ROOM_ID |
+| 0x14 | ROOM_JOIN | ROOM_ID | ROOM_ID, NAME, USER_ID (repeated: the members) |
+| 0x15 | ROOM_LEAVE | ROOM_ID | |
 | 0x20 | FILE_LIST | PATH | ENTRY (repeated) |
 | 0x21 | FILE_DOWNLOAD | PATH, OFFSET | TOKEN, SIZE, OFFSET |
 | 0x22 | FILE_UPLOAD | PATH, SIZE | TOKEN, OFFSET |
@@ -51,6 +55,11 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 | 0x40 | KICK | USER_ID | |
 | 0x41 | BROADCAST | TEXT | |
 | 0x50 | XFER | TOKEN | (transfer connections only) |
+| 0x60 | TRK_REGISTER | NAME, TEXT, PORT, COUNT, HOST, PASSWORD | (trackers only) |
+| 0x61 | TRK_LIST | | SERVER (repeated) (trackers only) |
+| 0x70 | ACCT_LIST | | ACCOUNT (repeated) |
+| 0x71 | ACCT_SET | LOGIN, PERMS, PASSWORD | creates or updates; PASSWORD optional on update |
+| 0x72 | ACCT_DELETE | LOGIN | |
 | 0x7F | PING | | |
 
 LOGIN must be the first frame on a connection. An empty LOGIN (or "guest")
@@ -60,7 +69,7 @@ joins as a guest if the server allows it.
 
 | Type | Name | Fields |
 |---|---|---|
-| 0x101 | CHAT | USER_ID, NICK, TEXT, EMOTE, TIME |
+| 0x101 | CHAT | USER_ID, NICK, TEXT, EMOTE, TIME, ROOM_ID (room chat only) |
 | 0x102 | PM | USER_ID, NICK, TEXT, TIME |
 | 0x103 | USER_JOIN | USER |
 | 0x104 | USER_LEAVE | USER_ID |
@@ -69,6 +78,10 @@ joins as a guest if the server allows it.
 | 0x107 | BROADCAST | TEXT |
 | 0x108 | KICKED | TEXT |
 | 0x109 | NEWS_DELETED | NEWS_ID (repeated) |
+| 0x10A | ROOM_JOIN | ROOM_ID, USER_ID (sent to the room's members) |
+| 0x10B | ROOM_LEAVE | ROOM_ID, USER_ID (sent to the room's members) |
+| 0x10C | ROOM_CHANGE | ROOM (sent to everyone: created, or member count changed) |
+| 0x10D | ROOM_CLOSED | ROOM_ID (sent to everyone: the last member left) |
 
 ## Fields
 
@@ -78,7 +91,7 @@ joins as a guest if the server allows it.
 | 2 | LOGIN | UTF-8 |
 | 3 | PASSWORD | UTF-8 |
 | 4 | NICK | UTF-8 |
-| 5 | ICON | u16 (reserved for user icons) |
+| 5 | ICON | u16: 0 none, 1 smiley, 2 heart, 3 star, 4 cat, 5 robot, 6 ghost, 7 bolt, 8 note, 9 diamond, 10 skull, 11 invader |
 | 6 | USER_ID | u32 |
 | 7 | PERMS | u32 bit mask |
 | 8 | SERVER_NAME | UTF-8 |
@@ -99,6 +112,14 @@ joins as a guest if the server allows it.
 | 23 | VERSION | u16 |
 | 24 | TIME | u64 Unix seconds |
 | 25 | AUTHOR | UTF-8 |
+| 26 | ROOM_ID | u32 |
+| 27 | ROOM | u32 id, u32 member count, name |
+| 28 | NAME | UTF-8 |
+| 29 | PORT | u16 |
+| 30 | COUNT | u32 |
+| 31 | HOST | ASCII host name or address |
+| 32 | SERVER | u16 port, u32 users, u16 host length, host, u16 name length, name, description |
+| 33 | ACCOUNT | u32 perms, login |
 
 Error codes: 1 bad request, 2 authentication, 3 denied, 4 not found,
 5 already exists, 6 full, 7 internal.
@@ -112,9 +133,11 @@ Error codes: 1 bad request, 2 authentication, 3 denied, 4 not found,
 | 4 | download | | 256 | delete news |
 | 8 | upload | | 512 | kick users |
 | 16 | create folders | | 1024 | broadcast |
-| 32 | delete files | | | |
+| 32 | delete files | | 2048 | create rooms |
+| | | | 4096 | manage accounts |
 
-Defaults: guest = 69 (chat, download, read news); user = 223; admin = 2047.
+Defaults: guest = 69 (chat, download, read news); user = 2271; admin = 8191.
+Joining a room needs only the chat permission.
 
 ## File transfers
 
@@ -130,3 +153,15 @@ with one OK or error frame, then:
 Resume: for downloads the client passes the length it already has as OFFSET.
 For uploads the server keeps partial data in a hidden `.name.part` file and
 tells the client where to continue through OFFSET in the ticket reply.
+
+## Trackers
+
+A tracker (`kodiakd tracker`, default port **10701**) uses the same TLS and
+framing. Each connection carries one request and one reply.
+
+* **TRK_REGISTER** from a server: NAME, TEXT (description), PORT, COUNT
+  (users online), optional HOST (address to show; otherwise the address the
+  tracker sees) and PASSWORD if the tracker requires one. Servers repeat it
+  every two minutes; a listing expires after six. One address may hold four
+  listings.
+* **TRK_LIST** from a client: the reply holds one SERVER field per listing.

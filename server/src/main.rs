@@ -41,6 +41,16 @@ struct Config {
     allow_guest: bool,
     max_users: usize,
     max_upload_bytes: u64,
+    /// Shown next to the name in tracker listings.
+    description: String,
+    /// Trackers to announce this server on, as "host:port".
+    trackers: Vec<String>,
+    /// Address clients should use, if it is not the one the tracker sees.
+    public_host: String,
+    /// Sent to trackers that ask for one; required from servers when this instance runs as a tracker.
+    tracker_password: String,
+    /// Port used by `kodiakd tracker`.
+    tracker_port: u16,
 }
 
 impl Default for Config {
@@ -53,6 +63,11 @@ impl Default for Config {
             allow_guest: true,
             max_users: 200,
             max_upload_bytes: 8 * 1024 * 1024 * 1024,
+            description: String::new(),
+            trackers: Vec::new(),
+            public_host: String::new(),
+            tracker_password: String::new(),
+            tracker_port: 10701,
         }
     }
 }
@@ -83,6 +98,19 @@ struct Session {
     kick: Arc<Notify>,
 }
 
+struct Room {
+    name: String,
+    members: Vec<u32>,
+}
+
+fn room_blob(id: u32, r: &Room) -> Vec<u8> {
+    let mut b = Vec::with_capacity(8 + r.name.len());
+    b.extend_from_slice(&id.to_be_bytes());
+    b.extend_from_slice(&(r.members.len() as u32).to_be_bytes());
+    b.extend_from_slice(r.name.as_bytes());
+    b
+}
+
 enum XferKind {
     Download,
     Upload { final_path: PathBuf },
@@ -104,6 +132,8 @@ struct Inner {
     news: Vec<Post>,
     next_post: u32,
     xfers: HashMap<[u8; 16], Xfer>,
+    rooms: HashMap<u32, Room>,
+    next_room: u32,
     fails: HashMap<IpAddr, (u32, Instant)>,
 }
 
@@ -176,6 +206,35 @@ impl State {
             if s.tx.try_send(data.clone()).is_err() {
                 s.kick.notify_one();
             }
+        }
+    }
+
+    fn send_to(inner: &Inner, msg: &Msg, ids: &[u32]) {
+        let data = Arc::new(msg.encode());
+        for id in ids {
+            if let Some(s) = inner.users.get(id) {
+                if s.tx.try_send(data.clone()).is_err() {
+                    s.kick.notify_one();
+                }
+            }
+        }
+    }
+
+    /// Take a user out of a room. An empty room closes.
+    fn leave_room(inner: &mut Inner, room: u32, user: u32) {
+        let Some(r) = inner.rooms.get_mut(&room) else { return };
+        let before = r.members.len();
+        r.members.retain(|m| *m != user);
+        if r.members.len() == before {
+            return;
+        }
+        if r.members.is_empty() {
+            inner.rooms.remove(&room);
+            State::broadcast(inner, &Msg::new(E_ROOM_CLOSED, 0).u32(F_ROOM_ID, room), None, 0);
+        } else {
+            let r = &inner.rooms[&room];
+            State::send_to(inner, &Msg::new(E_ROOM_LEAVE, 0).u32(F_ROOM_ID, room).u32(F_USER_ID, user), &r.members);
+            State::broadcast(inner, &Msg::new(E_ROOM_CHANGE, 0).bytes(F_ROOM, room_blob(room, r)), None, 0);
         }
     }
 
@@ -351,7 +410,7 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
             },
         };
         let txn = frame.txn;
-        let reply = match dispatch(&st, id, perms, &author, &frame) {
+        let reply = match dispatch(&st, id, perms, &author, &login, &frame) {
             Ok(m) => m,
             Err((code, text)) => error(txn, code, &text),
         };
@@ -362,6 +421,10 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
 
     {
         let mut g = st.inner.lock().unwrap();
+        let mine: Vec<u32> = g.rooms.iter().filter(|(_, r)| r.members.contains(&id)).map(|(k, _)| *k).collect();
+        for room in mine {
+            State::leave_room(&mut g, room, id);
+        }
         g.users.remove(&id);
         State::broadcast(&g, &Msg::new(E_USER_LEAVE, 0).u32(F_USER_ID, id), None, 0);
     }
@@ -370,7 +433,7 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
     println!("kodiakd: user {id} left");
 }
 
-fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, m: &Msg) -> Reply {
+fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: &Msg) -> Reply {
     let ok = Msg::new(m.ty | T_OK, m.txn);
     let can = |p: u32| perms & p != 0;
     match m.ty {
@@ -414,6 +477,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, m: &Msg) -> Repl
             if text.is_empty() {
                 return bad("Empty message.");
             }
+            let room = m.get_u32(F_ROOM_ID).unwrap_or(0);
             let g = st.inner.lock().unwrap();
             let nick = g.users.get(&id).map(|s| s.nick.clone()).unwrap_or_default();
             let ev = Msg::new(E_CHAT, 0)
@@ -422,7 +486,156 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, m: &Msg) -> Repl
                 .str(F_TEXT, &text)
                 .u8(F_EMOTE, m.get(F_EMOTE).map(|b| (b == [1]) as u8).unwrap_or(0))
                 .u64(F_TIME, now());
-            State::broadcast(&g, &ev, None, 0);
+            if room == 0 {
+                State::broadcast(&g, &ev, None, 0);
+            } else {
+                match g.rooms.get(&room) {
+                    Some(r) if r.members.contains(&id) => State::send_to(&g, &ev.u32(F_ROOM_ID, room), &r.members),
+                    _ => return Err((ERR_DENIED, "You are not in that room.".into())),
+                }
+            }
+            Ok(ok)
+        }
+
+        T_ROOM_LIST => {
+            let g = st.inner.lock().unwrap();
+            let mut ids: Vec<_> = g.rooms.keys().copied().collect();
+            ids.sort();
+            let mut r = ok;
+            for i in ids {
+                r = r.bytes(F_ROOM, room_blob(i, &g.rooms[&i]));
+            }
+            Ok(r)
+        }
+
+        T_ROOM_CREATE => {
+            if !can(P_ROOMS) {
+                return deny("create rooms");
+            }
+            let name = clean_line(m.get_str(F_NAME).unwrap_or(""), 40);
+            if name.is_empty() {
+                return bad("A room needs a name.");
+            }
+            let mut g = st.inner.lock().unwrap();
+            if g.rooms.values().any(|r| r.name.to_lowercase() == name.to_lowercase()) {
+                return Err((ERR_EXISTS, "There is already a room with that name.".into()));
+            }
+            if g.rooms.len() >= 200 {
+                return Err((ERR_FULL, "There are too many rooms open.".into()));
+            }
+            g.next_room += 1;
+            let rid = g.next_room;
+            let room = Room { name, members: vec![id] };
+            State::broadcast(&g, &Msg::new(E_ROOM_CHANGE, 0).bytes(F_ROOM, room_blob(rid, &room)), None, 0);
+            g.rooms.insert(rid, room);
+            Ok(ok.u32(F_ROOM_ID, rid))
+        }
+
+        T_ROOM_JOIN => {
+            if !can(P_CHAT) {
+                return deny("chat");
+            }
+            let rid = m.get_u32(F_ROOM_ID).unwrap_or(0);
+            let mut g = st.inner.lock().unwrap();
+            let Some(r) = g.rooms.get_mut(&rid) else {
+                return Err((ERR_NOT_FOUND, "That room has closed.".into()));
+            };
+            let joined = !r.members.contains(&id);
+            if joined {
+                if r.members.len() >= 500 {
+                    return Err((ERR_FULL, "That room is full.".into()));
+                }
+                r.members.push(id);
+            }
+            let r = &g.rooms[&rid];
+            if joined {
+                let others: Vec<u32> = r.members.iter().copied().filter(|u| *u != id).collect();
+                State::send_to(&g, &Msg::new(E_ROOM_JOIN, 0).u32(F_ROOM_ID, rid).u32(F_USER_ID, id), &others);
+                State::broadcast(&g, &Msg::new(E_ROOM_CHANGE, 0).bytes(F_ROOM, room_blob(rid, r)), None, 0);
+            }
+            let mut rep = ok.u32(F_ROOM_ID, rid).str(F_NAME, &r.name);
+            for u in &r.members {
+                rep = rep.u32(F_USER_ID, *u);
+            }
+            Ok(rep)
+        }
+
+        T_ROOM_LEAVE => {
+            let rid = m.get_u32(F_ROOM_ID).unwrap_or(0);
+            let mut g = st.inner.lock().unwrap();
+            State::leave_room(&mut g, rid, id);
+            Ok(ok)
+        }
+
+        T_ACCT_LIST => {
+            if !can(P_ACCOUNTS) {
+                return deny("manage accounts");
+            }
+            let g = st.inner.lock().unwrap();
+            let mut names: Vec<_> = g.accounts.iter().collect();
+            names.sort_by(|a, b| a.0.cmp(b.0));
+            let mut r = ok;
+            for (n, a) in names {
+                let mut b = a.perms.to_be_bytes().to_vec();
+                b.extend_from_slice(n.as_bytes());
+                r = r.bytes(F_ACCOUNT, b);
+            }
+            Ok(r)
+        }
+
+        T_ACCT_SET => {
+            if !can(P_ACCOUNTS) {
+                return deny("manage accounts");
+            }
+            let name = m.get_str(F_LOGIN).unwrap_or("").trim().to_lowercase();
+            if !valid_login(&name) {
+                return bad("That login name is not allowed.");
+            }
+            let pw = m.get_str(F_PASSWORD).unwrap_or("");
+            if !pw.is_empty() && pw.len() < 8 {
+                return bad("Use a password of at least 8 characters.");
+            }
+            // Hashing is deliberately slow, so do it before taking the lock.
+            let hash = (!pw.is_empty()).then(|| hash_password(pw));
+            let perms = m.get_u32(F_PERMS).map(|p| p & P_ADMIN);
+            let mut g = st.inner.lock().unwrap();
+            match g.accounts.get_mut(&name) {
+                Some(a) => {
+                    if name == login && perms.map(|p| p & P_ACCOUNTS == 0).unwrap_or(false) {
+                        return bad("You cannot take account management away from yourself.");
+                    }
+                    if let Some(p) = perms {
+                        a.perms = p;
+                    }
+                    if let Some(h) = hash {
+                        a.hash = h;
+                    }
+                }
+                None => {
+                    let Some(h) = hash else { return bad("A new account needs a password.") };
+                    if g.accounts.len() >= 5000 {
+                        return Err((ERR_FULL, "There are too many accounts.".into()));
+                    }
+                    g.accounts.insert(name, Account { hash: h, perms: perms.unwrap_or(P_USER) });
+                }
+            }
+            st.save_json("accounts.json", &g.accounts);
+            Ok(ok)
+        }
+
+        T_ACCT_DELETE => {
+            if !can(P_ACCOUNTS) {
+                return deny("manage accounts");
+            }
+            let name = m.get_str(F_LOGIN).unwrap_or("").trim().to_lowercase();
+            if name == login {
+                return bad("You cannot delete the account you are logged in with.");
+            }
+            let mut g = st.inner.lock().unwrap();
+            if g.accounts.remove(&name).is_none() {
+                return Err((ERR_NOT_FOUND, "There is no such account.".into()));
+            }
+            st.save_json("accounts.json", &g.accounts);
             Ok(ok)
         }
 
@@ -658,6 +871,10 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, m: &Msg) -> Repl
     }
 }
 
+fn valid_login(n: &str) -> bool {
+    !(n == "guest" || n.is_empty() || n.len() > 32 || n.chars().any(|c| c.is_control() || c.is_whitespace()))
+}
+
 fn new_token(st: &Arc<State>, x: Xfer) -> [u8; 16] {
     let mut t = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut t);
@@ -792,7 +1009,7 @@ fn user_command(dir: &Path, args: &[String]) -> Res<()> {
             }
         }
         (Some("add"), Some(n)) => {
-            if n == "guest" || n.is_empty() || n.len() > 32 || n.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            if !valid_login(&n) {
                 return Err("that login name is not allowed".into());
             }
             if accounts.contains_key(&n) {
@@ -852,7 +1069,12 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
     let acceptor = TlsAcceptor::from(Arc::new(tls));
 
     let news: Vec<Post> = load_json(&dir.join("news.json"));
-    let accounts: HashMap<String, Account> = load_json(&dir.join("accounts.json"));
+    let mut accounts: HashMap<String, Account> = load_json(&dir.join("accounts.json"));
+    for a in accounts.values_mut() {
+        if a.perms == P_ADMIN_V0 {
+            a.perms = P_ADMIN; // admins made before 0.2 get the permissions added since
+        }
+    }
     if accounts.is_empty() {
         println!("kodiakd: no accounts yet. Create one with: kodiakd user add NAME --admin");
     }
@@ -863,6 +1085,24 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
     println!("kodiakd: \"{}\" listening on {}:{}", cfg.name, cfg.bind, cfg.port);
     println!("kodiakd: sharing {}", st.root.display());
     println!("kodiakd: certificate fingerprint (SHA-256):\n  {fp}");
+
+    for entry in cfg.trackers.clone() {
+        let st = st.clone();
+        tokio::spawn(async move {
+            let mut said = String::new();
+            loop {
+                let now = match announce(&st, &entry).await {
+                    Ok(()) => format!("listed on tracker {entry}"),
+                    Err(e) => format!("could not reach tracker {entry}: {e}"),
+                };
+                if now != said {
+                    println!("kodiakd: {now}");
+                    said = now;
+                }
+                tokio::time::sleep(Duration::from_secs(120)).await;
+            }
+        });
+    }
 
     let live = Arc::new(tokio::sync::Semaphore::new(cfg.max_users * 4 + 16));
     loop {
@@ -884,6 +1124,200 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
     }
 }
 
+// ---------------------------------------------------------------- tracker
+
+/// Accepts any certificate, or only the one with a given SHA-256
+/// fingerprint when the tracker entry is written "host:port#FINGERPRINT".
+/// Announcing to a tracker only sends information that is public anyway.
+#[derive(Debug)]
+struct PinVerifier {
+    pin: Option<Vec<u8>>,
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match &self.pin {
+            Some(p) if Sha256::digest(end_entity.as_ref()).as_slice() != p.as_slice() => {
+                Err(rustls::Error::General("tracker fingerprint does not match".into()))
+            }
+            _ => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// Tell one tracker about this server. Called every two minutes.
+async fn announce(st: &Arc<State>, entry: &str) -> Res<()> {
+    let (addr, pin) = match entry.split_once('#') {
+        Some((a, f)) => {
+            let bytes: Result<Vec<u8>, _> = f.split(':').map(|h| u8::from_str_radix(h, 16)).collect();
+            (a, Some(bytes.map_err(|_| "bad tracker fingerprint")?))
+        }
+        None => (entry, None),
+    };
+    let addr = if addr.contains(':') { addr.to_string() } else { format!("{addr}:10701") };
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let algs = provider.signature_verification_algorithms;
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinVerifier { pin, algs }))
+        .with_no_client_auth();
+    let tcp = timeout(Duration::from_secs(10), TcpStream::connect(&addr)).await??;
+    let name = rustls::pki_types::ServerName::try_from("kodiak")?;
+    let mut tls = timeout(Duration::from_secs(10), tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp)).await??;
+    let users = st.inner.lock().unwrap().users.len() as u32;
+    let mut m = Msg::new(T_TRK_REGISTER, 1)
+        .str(F_NAME, &st.cfg.name)
+        .str(F_TEXT, &st.cfg.description)
+        .u16(F_PORT, st.cfg.port)
+        .u32(F_COUNT, users);
+    if !st.cfg.public_host.is_empty() {
+        m = m.str(F_HOST, &st.cfg.public_host);
+    }
+    if !st.cfg.tracker_password.is_empty() {
+        m = m.str(F_PASSWORD, &st.cfg.tracker_password);
+    }
+    tls.write_all(&m.encode()).await?;
+    tls.flush().await?;
+    let reply = timeout(Duration::from_secs(10), read_frame(&mut tls)).await??;
+    if reply.ty != (T_TRK_REGISTER | T_OK) {
+        return Err(reply.get_str(F_TEXT).unwrap_or("the tracker refused").to_string().into());
+    }
+    Ok(())
+}
+
+struct Listing {
+    ip: IpAddr,
+    host: String,
+    port: u16,
+    name: String,
+    desc: String,
+    users: u32,
+    seen: Instant,
+}
+
+/// `kodiakd tracker`: a directory of servers. Servers announce themselves
+/// every two minutes; clients ask for the list. Entries expire after six.
+async fn run_tracker(dir: PathBuf, cfg: Config) -> Res<()> {
+    let cert = std::fs::read(dir.join("cert.der"))?;
+    let key = std::fs::read(dir.join("key.der"))?;
+    let fp = fingerprint(&cert);
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(cert)],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
+        )?;
+    let acceptor = TlsAcceptor::from(Arc::new(tls));
+    let list: Arc<Mutex<Vec<Listing>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind((cfg.bind.as_str(), cfg.tracker_port)).await?;
+    println!("kodiakd: tracker listening on {}:{}", cfg.bind, cfg.tracker_port);
+    println!("kodiakd: certificate fingerprint (SHA-256):\n  {fp}");
+    let live = Arc::new(tokio::sync::Semaphore::new(256));
+    let password = Arc::new(cfg.tracker_password.clone());
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            acc = listener.accept() => {
+                let Ok((tcp, addr)) = acc else { continue };
+                let Ok(permit) = live.clone().try_acquire_owned() else { continue };
+                let (a, l, pw) = (acceptor.clone(), list.clone(), password.clone());
+                tokio::spawn(async move {
+                    let _ = tracker_conn(tcp, addr, a, l, pw).await;
+                    drop(permit);
+                });
+            }
+        }
+    }
+}
+
+async fn tracker_conn(tcp: TcpStream, addr: SocketAddr, acceptor: TlsAcceptor, list: Arc<Mutex<Vec<Listing>>>, password: Arc<String>) -> Res<()> {
+    let mut tls = timeout(Duration::from_secs(10), acceptor.accept(tcp)).await??;
+    let m = timeout(Duration::from_secs(15), read_frame(&mut tls)).await??;
+    let reply = match m.ty {
+        T_TRK_REGISTER => {
+            let name = clean_line(m.get_str(F_NAME).unwrap_or(""), 60);
+            let port = m.get_u16(F_PORT).unwrap_or(0);
+            let host = clean_line(m.get_str(F_HOST).unwrap_or(""), 255);
+            let host_ok = host.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c));
+            if !password.is_empty() && m.get_str(F_PASSWORD) != Some(password.as_str()) {
+                error(m.txn, ERR_AUTH, "This tracker needs a password.")
+            } else if name.is_empty() || port == 0 || !host_ok {
+                error(m.txn, ERR_BAD_REQUEST, "Incomplete listing.")
+            } else {
+                let mut g = list.lock().unwrap();
+                g.retain(|e| e.seen.elapsed() < Duration::from_secs(360) && !(e.ip == addr.ip() && e.port == port));
+                if g.iter().filter(|e| e.ip == addr.ip()).count() >= 4 || g.len() >= 2000 {
+                    error(m.txn, ERR_FULL, "Too many listings.")
+                } else {
+                    g.push(Listing {
+                        ip: addr.ip(),
+                        host: if host.is_empty() { addr.ip().to_string() } else { host },
+                        port,
+                        name,
+                        desc: clean_line(m.get_str(F_TEXT).unwrap_or(""), 200),
+                        users: m.get_u32(F_COUNT).unwrap_or(0),
+                        seen: Instant::now(),
+                    });
+                    Msg::new(T_TRK_REGISTER | T_OK, m.txn)
+                }
+            }
+        }
+        T_TRK_LIST => {
+            let mut g = list.lock().unwrap();
+            g.retain(|e| e.seen.elapsed() < Duration::from_secs(360));
+            let mut r = Msg::new(T_TRK_LIST | T_OK, m.txn);
+            for e in g.iter() {
+                let mut b = Vec::new();
+                b.extend_from_slice(&e.port.to_be_bytes());
+                b.extend_from_slice(&e.users.to_be_bytes());
+                b.extend_from_slice(&(e.host.len() as u16).to_be_bytes());
+                b.extend_from_slice(e.host.as_bytes());
+                b.extend_from_slice(&(e.name.len() as u16).to_be_bytes());
+                b.extend_from_slice(e.name.as_bytes());
+                b.extend_from_slice(e.desc.as_bytes());
+                r = r.bytes(F_SERVER, b);
+            }
+            r
+        }
+        _ => error(m.txn, ERR_BAD_REQUEST, "This is a tracker, not a server."),
+    };
+    send_now(&mut tls, reply).await?;
+    let _ = tls.shutdown().await;
+    Ok(())
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut dir = std::env::var("KODIAK_DATA").map(PathBuf::from).unwrap_or_else(|_| {
@@ -898,6 +1332,10 @@ fn main() {
             let cfg = init(&dir)?;
             tokio::runtime::Runtime::new()?.block_on(run(dir.clone(), cfg))
         }
+        Some("tracker") => {
+            let cfg = init(&dir)?;
+            tokio::runtime::Runtime::new()?.block_on(run_tracker(dir.clone(), cfg))
+        }
         Some("init") => init(&dir).map(|_| println!("kodiakd: data folder ready at {}", dir.display())),
         Some("user") => {
             init(&dir)?;
@@ -909,7 +1347,7 @@ fn main() {
             Ok(())
         }
         _ => {
-            println!("kodiakd {} - Kodiak server\n\nusage: kodiakd [--data DIR] [run | init | fingerprint | user ...]\n\n  run          start the server (default)\n  init         create the data folder and certificate\n  fingerprint  print the certificate fingerprint clients will see\n  user list | add NAME [--admin] [--perms N] | passwd NAME | perms NAME N | del NAME\n\nData folder: --data DIR, or $KODIAK_DATA, or ~/.kodiakd", env!("CARGO_PKG_VERSION"));
+            println!("kodiakd {} - Kodiak server\n\nusage: kodiakd [--data DIR] [run | tracker | init | fingerprint | user ...]\n\n  run          start the server (default)\n  tracker      run a server directory instead (port 10701)\n  init         create the data folder and certificate\n  fingerprint  print the certificate fingerprint clients will see\n  user list | add NAME [--admin] [--perms N] | passwd NAME | perms NAME N | del NAME\n\nData folder: --data DIR, or $KODIAK_DATA, or ~/.kodiakd", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
     })();

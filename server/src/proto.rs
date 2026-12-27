@@ -11,6 +11,10 @@ pub const T_SET_NICK: u16 = 0x02;
 pub const T_USER_LIST: u16 = 0x03;
 pub const T_CHAT_SEND: u16 = 0x10;
 pub const T_PM_SEND: u16 = 0x11;
+pub const T_ROOM_LIST: u16 = 0x12;
+pub const T_ROOM_CREATE: u16 = 0x13;
+pub const T_ROOM_JOIN: u16 = 0x14;
+pub const T_ROOM_LEAVE: u16 = 0x15;
 pub const T_FILE_LIST: u16 = 0x20;
 pub const T_FILE_DOWNLOAD: u16 = 0x21;
 pub const T_FILE_UPLOAD: u16 = 0x22;
@@ -23,6 +27,11 @@ pub const T_NEWS_DELETE: u16 = 0x33;
 pub const T_KICK: u16 = 0x40;
 pub const T_BROADCAST: u16 = 0x41;
 pub const T_XFER: u16 = 0x50;
+pub const T_TRK_REGISTER: u16 = 0x60;
+pub const T_TRK_LIST: u16 = 0x61;
+pub const T_ACCT_LIST: u16 = 0x70;
+pub const T_ACCT_SET: u16 = 0x71;
+pub const T_ACCT_DELETE: u16 = 0x72;
 pub const T_PING: u16 = 0x7f;
 pub const T_OK: u16 = 0x8000;
 pub const T_ERROR: u16 = 0xffff;
@@ -37,6 +46,10 @@ pub const E_NEWS_POSTED: u16 = 0x106;
 pub const E_BROADCAST: u16 = 0x107;
 pub const E_KICKED: u16 = 0x108;
 pub const E_NEWS_DELETED: u16 = 0x109;
+pub const E_ROOM_JOIN: u16 = 0x10a;
+pub const E_ROOM_LEAVE: u16 = 0x10b;
+pub const E_ROOM_CHANGE: u16 = 0x10c;
+pub const E_ROOM_CLOSED: u16 = 0x10d;
 
 // Fields.
 pub const F_TEXT: u16 = 1;
@@ -64,6 +77,14 @@ pub const F_ERR_CODE: u16 = 22;
 pub const F_VERSION: u16 = 23;
 pub const F_TIME: u16 = 24;
 pub const F_AUTHOR: u16 = 25;
+pub const F_ROOM_ID: u16 = 26;
+pub const F_ROOM: u16 = 27;
+pub const F_NAME: u16 = 28;
+pub const F_PORT: u16 = 29;
+pub const F_COUNT: u16 = 30;
+pub const F_HOST: u16 = 31;
+pub const F_SERVER: u16 = 32;
+pub const F_ACCOUNT: u16 = 33;
 
 // Error codes.
 pub const ERR_BAD_REQUEST: u16 = 1;
@@ -86,8 +107,11 @@ pub const P_NEWS_POST: u32 = 128;
 pub const P_NEWS_DELETE: u32 = 256;
 pub const P_KICK: u32 = 512;
 pub const P_BROADCAST: u32 = 1024;
-pub const P_ADMIN: u32 = 0x7ff;
-pub const P_USER: u32 = P_CHAT | P_PM | P_DOWNLOAD | P_UPLOAD | P_MKDIR | P_NEWS_READ | P_NEWS_POST;
+pub const P_ROOMS: u32 = 2048;
+pub const P_ACCOUNTS: u32 = 4096;
+pub const P_ADMIN: u32 = 0x1fff;
+pub const P_ADMIN_V0: u32 = 0x7ff; // what "admin" meant before rooms and account editing existed
+pub const P_USER: u32 = P_CHAT | P_PM | P_DOWNLOAD | P_UPLOAD | P_MKDIR | P_NEWS_READ | P_NEWS_POST | P_ROOMS;
 pub const P_GUEST: u32 = P_CHAT | P_DOWNLOAD | P_NEWS_READ;
 
 #[derive(Debug, Clone)]

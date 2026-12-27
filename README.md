@@ -1,9 +1,9 @@
 # Kodiak
 
 A modern take on Haxial KDX for Window Maker: one small server your friends
-connect to for **chat, private messages, file sharing and a threaded news
-board**, with a client written in WINGs (Window Maker's own toolkit) and a
-dockapp.
+connect to for **chat and chat rooms, private messages, file sharing and a
+threaded news board**, with a client written in WINGs (Window Maker's own
+toolkit), a dockapp, and a tracker for finding servers.
 
 "Kodiak" is a working name. It is a new program with a new protocol; it does
 not talk to original KDX servers or clients.
@@ -48,10 +48,30 @@ The first run creates `~/.kodiakd/` (or `--data DIR`, or `$KODIAK_DATA`):
 It prints a certificate fingerprint. Give that to your friends so they can
 check it the first time they connect (`kodiakd fingerprint` prints it again).
 
-Accounts: `kodiakd user list | add NAME [--admin] [--perms N] | passwd NAME |
-perms NAME N | del NAME`. Permission numbers are in `doc/PROTOCOL.md`. Guests
-(no login) can chat, download and read news; turn them off with
-`allow_guest = false`. Restart the server after changing accounts.
+Accounts: once you have one administrator, manage the rest from the client
+(Server menu, Accounts...): add and delete accounts, set passwords, and tick
+what each account may do. The command line still works while the server is
+stopped: `kodiakd user list | add NAME [--admin] [--perms N] | passwd NAME |
+perms NAME N | del NAME`. Guests (no login) can chat, join rooms, download and
+read news; turn them off with `allow_guest = false`.
+
+## Trackers
+
+A tracker is a directory of servers, so people can find yours without being
+told the address.
+
+    kodiakd --data ~/.kodiak-tracker tracker      # listens on port 10701
+
+To list a server on one, add to its `config.toml` and restart it:
+
+    description = "Retro games and music"
+    trackers = ["tracker.example.org"]
+    public_host = "my.server.example"     # optional: the address to show
+
+Servers announce themselves every two minutes and drop off the list six
+minutes after they stop. A tracker can ask for a password
+(`tracker_password`, on both sides). To pin a tracker's identity, write the
+entry as `"host:port#FINGERPRINT"`.
 
 ## Use the client
 
@@ -61,9 +81,18 @@ perms NAME N | del NAME`. Permission numbers are in `doc/PROTOCOL.md`. Guests
 
 * **Chat**: type and press Return. `/me waves` sends an action. Double-click
   a name to send a private message.
-* **Files**: double-click folders to enter, files to download. Downloads go
-  to `~/Downloads` (change with "Download Folder..."). Interrupted transfers
-  resume when you start them again.
+* **Rooms**: "Rooms..." lists the rooms on the server. Join one or make your
+  own; each room opens in its own window, and closing it leaves the room. A
+  room disappears when the last person leaves.
+* **Profile** (in the menu): your nickname and one of eleven little icons
+  shown next to your name.
+* **Find Servers** ("Find..." in the connect window): ask a tracker which
+  servers are up and pick one.
+* **Files**: double-click folders to enter, files to download. Select a
+  folder and press Download to fetch it with everything inside. Downloads
+  go to `~/Downloads` (change with "Download Folder..."), two at a time.
+  Interrupted transfers resume when you start them again.
+* **Accounts** (Server menu, administrators only): manage who can log in.
 * **News**: threaded posts with replies.
 * **Transfers**: progress, speed, cancel.
 
@@ -108,11 +137,16 @@ With a server running locally and an `admin` account:
 
     KTEST_PASSWORD=... make test
 
-runs 39 checks (run it with nobody else connected) covering login, chat, private messages, permissions, upload,
-resumed download, path escapes, forged tickets, news and kicking.
+runs more than 50 checks (run it with nobody else connected) covering
+login, chat, rooms, private messages, permissions, upload, resumed download,
+path escapes, forged tickets, news, account management and kicking. Give a
+tracker port as a third argument to `tests/ktest` to check the tracker too.
 
 ## Not there yet
 
-Things KDX had that this first version does not: multiple chat rooms, user
-icons, folder downloads, a tracker for finding servers, and editing accounts
-from inside the client (use `kodiakd user` for now).
+* Icons are a built-in set; you cannot upload your own picture.
+* Rooms are open to everyone on the server (no private or password rooms).
+* Permission changes reach a logged-in user the next time they connect.
+* Users cannot change their own password; an administrator sets it.
+* A tracker lists whatever servers announce themselves; it does not check
+  that they are reachable.

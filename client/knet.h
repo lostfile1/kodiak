@@ -7,31 +7,38 @@
 
 #define K_VERSION 1
 #define K_DEFAULT_PORT 10700
+#define K_TRACKER_PORT 10701
 
 enum {
     T_LOGIN = 0x01, T_SET_NICK = 0x02, T_USER_LIST = 0x03,
     T_CHAT_SEND = 0x10, T_PM_SEND = 0x11,
+    T_ROOM_LIST = 0x12, T_ROOM_CREATE = 0x13, T_ROOM_JOIN = 0x14, T_ROOM_LEAVE = 0x15,
     T_FILE_LIST = 0x20, T_FILE_DOWNLOAD = 0x21, T_FILE_UPLOAD = 0x22,
     T_FILE_MKDIR = 0x23, T_FILE_DELETE = 0x24,
     T_NEWS_LIST = 0x30, T_NEWS_GET = 0x31, T_NEWS_POST = 0x32, T_NEWS_DELETE = 0x33,
-    T_KICK = 0x40, T_BROADCAST = 0x41, T_XFER = 0x50, T_PING = 0x7f,
+    T_KICK = 0x40, T_BROADCAST = 0x41, T_XFER = 0x50,
+    T_TRK_REGISTER = 0x60, T_TRK_LIST = 0x61,
+    T_ACCT_LIST = 0x70, T_ACCT_SET = 0x71, T_ACCT_DELETE = 0x72, T_PING = 0x7f,
     T_OK = 0x8000, T_ERROR = 0xffff,
     E_CHAT = 0x101, E_PM = 0x102, E_USER_JOIN = 0x103, E_USER_LEAVE = 0x104,
     E_USER_CHANGE = 0x105, E_NEWS_POSTED = 0x106, E_BROADCAST = 0x107,
-    E_KICKED = 0x108, E_NEWS_DELETED = 0x109
+    E_KICKED = 0x108, E_NEWS_DELETED = 0x109,
+    E_ROOM_JOIN = 0x10a, E_ROOM_LEAVE = 0x10b, E_ROOM_CHANGE = 0x10c, E_ROOM_CLOSED = 0x10d
 };
 
 enum {
     F_TEXT = 1, F_LOGIN, F_PASSWORD, F_NICK, F_ICON, F_USER_ID, F_PERMS,
     F_SERVER_NAME, F_MOTD, F_USER, F_PATH, F_OFFSET, F_SIZE, F_TOKEN, F_ENTRY,
     F_NEWS_ID, F_PARENT_ID, F_SUBJECT, F_BODY, F_POST, F_EMOTE, F_ERR_CODE,
-    F_VERSION, F_TIME, F_AUTHOR
+    F_VERSION, F_TIME, F_AUTHOR,
+    F_ROOM_ID, F_ROOM, F_NAME, F_PORT, F_COUNT, F_HOST, F_SERVER, F_ACCOUNT
 };
 
 enum {
     P_CHAT = 1, P_PM = 2, P_DOWNLOAD = 4, P_UPLOAD = 8, P_MKDIR = 16,
     P_DELETE = 32, P_NEWS_READ = 64, P_NEWS_POST = 128, P_NEWS_DELETE = 256,
-    P_KICK = 512, P_BROADCAST = 1024
+    P_KICK = 512, P_BROADCAST = 1024, P_ROOMS = 2048, P_ACCOUNTS = 4096,
+    P_USER = 2271, P_ADMIN = 0x1fff
 };
 
 typedef struct { uint8_t *d; size_t len, cap; } Buf;
@@ -67,7 +74,7 @@ int conn_read_frame(Conn *c, Buf *store, Msg *out);    /* blocking; 0 on success
 /* Read whatever has arrived and hand over each complete frame. -1 when the connection is gone. */
 int conn_pump(Conn *c, void (*cb)(const Msg *m, void *ud), void *ud);
 
-enum { XF_RUN, XF_DONE, XF_FAIL, XF_CANCEL };
+enum { XF_RUN, XF_DONE, XF_FAIL, XF_CANCEL, XF_WAIT };   /* XF_WAIT: queued, not started yet */
 typedef struct Xfer {
     int id, upload;
     char host[256];
@@ -76,6 +83,8 @@ typedef struct Xfer {
     char local[4096];        /* final local path */
     char name[256];
     char remote_dir[1024];
+    char remote[1300];       /* full remote path, for queued downloads */
+    int asked;               /* a ticket has been requested from the server */
     uint64_t size, offset;
     volatile uint64_t done;
     volatile int state, cancel;
