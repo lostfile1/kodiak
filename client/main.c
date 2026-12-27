@@ -6,6 +6,7 @@
  * badge, a Window Maker application menu, WINGs file panels, urgency hints
  * for private messages and settings kept in ~/GNUstep/Defaults/Kodiak.
  */
+#define _GNU_SOURCE
 #include <WINGs/WINGs.h>
 #include <WMaker.h>
 #include <wraster.h>
@@ -23,13 +24,17 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <dirent.h>
 #include "knet.h"
+#include "voice.h"
 
-#define KODIAK_VERSION "0.3.1"
+#define KODIAK_VERSION "0.4.0"
+#define PENDING_MAX 4096        /* requests that can be waiting for an answer at once */
 
 enum { TAB_CHAT, TAB_FILES, TAB_NEWS, TAB_XFERS };
 enum { K_NONE, K_USERS, K_FILES, K_DL, K_UL, K_RELOAD_FILES, K_NEWS, K_NEWSGET,
-       K_WALK, K_ROOMS, K_ROOMJOIN, K_ROOMCREATE, K_ACCTS, K_RELOAD_ACCTS, K_AVATAR };
+       K_WALK, K_ROOMS, K_ROOMJOIN, K_ROOMCREATE, K_ACCTS, K_RELOAD_ACCTS, K_AVATAR,
+       K_QUIET, K_SAY, K_SEARCH, K_INFO, K_HISTORY, K_MEMBERS, K_BANS, K_LOG };
 
 typedef struct {
     uint32_t id, perms;
@@ -37,8 +42,9 @@ typedef struct {
     char nick[100];
     WMPixmap *av;       /* their profile picture, once fetched */
     int av_asked;
+    double spoke;       /* when their voice was last heard */
 } User;
-typedef struct { int dir; uint64_t size, mtime; char name[256]; } File;
+typedef struct { int dir; uint64_t size, mtime; char name[256]; char path[1300]; } File;   /* path: where it is on the server */
 typedef struct { uint32_t id, parent; uint64_t time; int depth; char author[64]; char subject[200]; } Post;
 typedef struct { uint32_t txn; int kind; char *a, *b; uint64_t n; } Pending;
 typedef struct Room {
@@ -48,11 +54,13 @@ typedef struct Room {
     WMText *text;
     WMList *list;
     WMTextField *in;
+    WMButton *talk;
+    char topic[124];
     uint32_t *m;
     int nm;
     struct Room *next;
 } Room;
-typedef struct { uint32_t id, count; char name[64]; } RoomInfo;
+typedef struct { uint32_t id, count; int locked; char name[64]; } RoomInfo;
 typedef struct { char remote[1300], local[2048]; int depth; } Walk;
 typedef struct { char host[256]; int port; uint32_t users; char name[64], desc[204]; } Listed;
 typedef struct { uint32_t perms; char name[40]; } Acct;
@@ -78,7 +86,9 @@ static struct {
     WMTextField *input;
     WMButton *bpm, *bkick, *brooms;
 
-    WMButton *bup, *breload, *bdl, *bul, *bmk, *bdel, *bfolder;
+    WMButton *bup, *breload, *bdl, *bul, *bmk, *bdel, *bsearch, *binfo;
+    char search[80], note[100];         /* the search being shown, and the server's note about this folder */
+    struct { int ready, dir; uint64_t size, when; char path[1300], text[600]; } info;
     WMLabel *pathl;
     WMList *files;
 
@@ -99,6 +109,9 @@ static struct {
     WMList *rlist;
     RoomInfo *rl; int nrl;
     Room *rooms;
+    int vpipe[2];               /* the voice engine pokes this when a frame is ready to send */
+    uint32_t talk_room;         /* the room the microphone is on in, 0 for none */
+    double last_voice;
 
     /* tracker window */
     WMWindow *twin;
@@ -112,6 +125,15 @@ static struct {
     WMTextField *alogin, *apass;
     WMButton *aperm[13];
     Acct *ac; int nac;
+
+    /* speech, members, messages, password, bans, log */
+    WMWindow *swin, *mwin, *memwin, *pwwin, *bwin, *lwin;
+    WMButton *son;
+    WMTextField *scmd, *pwold, *pwnew, *pwnew2;
+    WMText *mtext, *ltext;
+    WMList *memlist, *blist;
+    Acct *mem; int nmem;
+    struct { uint64_t when; char line[420]; } *bans; int nbans;
 
     /* profile window */
     WMWindow *pwin;
@@ -146,7 +168,7 @@ static struct {
     Post *p; int np;
     uint32_t shown_post;
     Xfer **x; int nx, next_xid;
-    Pending pend[64];
+    Pending pend[PENDING_MAX];
     PM *pms;
 
     char *alerts[16]; int nalerts, alerting;
@@ -167,10 +189,12 @@ static void pump_queue(void);
 static void fetch_avatars(void);
 static void walk_next(void);
 static void fill_xfers(void);
+static void got_files(const Msg *m, const char *path, const char *query);
 static void rooms_refresh(void);
 static void room_fill(Room *r);
 static void accounts_reload(void);
 static void place(WMWidget *w, int x, int y, int wd, int ht);
+static void show_info(void);
 
 /* ------------------------------------------------------------ small helpers */
 
@@ -198,6 +222,7 @@ static void flush_alerts(void)
         WMRunAlertPanel(A.scr, A.win, "Kodiak", msg, "OK", NULL, NULL);
         free(msg);
     }
+    show_info();
     A.alerting = 0;
 }
 
@@ -230,6 +255,13 @@ static char *field(WMTextField *f)
     return s ? s : wstrdup("");
 }
 
+static double now_s(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
 static User *find_user(uint32_t id)
 {
     for (int i = 0; i < A.nu; i++)
@@ -255,7 +287,7 @@ static const char *download_dir(void)
 
 static void remember(uint32_t txn, int kind, const char *a, const char *b, uint64_t n)
 {
-    for (int i = 0; i < 64; i++)
+    for (int i = 0; i < PENDING_MAX; i++)
         if (A.pend[i].txn == 0) {
             A.pend[i].txn = txn;
             A.pend[i].kind = kind;
@@ -475,6 +507,11 @@ static void mark_read(void)
     for (Room *r = A.rooms; r; r = r->next)
         if (fw == WMWidgetXID(r->win))
             set_urgent(r->win, 0);
+    if (A.mwin && fw == WMWidgetXID(A.mwin) && A.unread_pm) {
+        A.unread_pm = 0;
+        set_urgent(A.mwin, 0);
+        update_status();
+    }
     if (!is_focused())
         return;
     int before = A.unread_chat + A.unread_pm + A.news_flag;
@@ -672,6 +709,13 @@ static void paint_user(User *u, Drawable d, int state, WMRect *r)
     WMFont *f = (u->id == A.myid) ? A.bold : A.font;
     WMDrawString(A.scr, d, admin ? A.red : guest ? A.dark : A.black, f, r->pos.x + 22,
                  r->pos.y + (r->size.height - (int)WMFontHeight(f)) / 2, u->nick, strlen(u->nick));
+    if (u->spoke && now_s() - u->spoke < 0.6) {         /* talking right now */
+        int cx = r->pos.x + r->size.width - 20, cy = r->pos.y + r->size.height / 2;
+        GC gc = WMColorGC(A.green);
+        XFillArc(A.dpy, d, gc, cx - 3, cy - 3, 6, 6, 0, 360 * 64);
+        XDrawArc(A.dpy, d, gc, cx - 6, cy - 6, 12, 12, -50 * 64, 100 * 64);
+        XDrawArc(A.dpy, d, gc, cx - 9, cy - 9, 18, 18, -50 * 64, 100 * 64);
+    }
 }
 
 static void draw_user(WMList *l, int index, Drawable d, char *text, int state, WMRect *r)
@@ -809,21 +853,37 @@ static void user_kick(WMWidget *w, void *d)
     int row = WMGetListSelectedItemRow(A.users);
     if (row < 0 || row >= A.nu || !need_conn())
         return;
-    char q[200];
-    snprintf(q, sizeof q, "Disconnect %s from the server?", A.u[row].nick);
-    if (WMRunAlertPanel(A.scr, A.win, "Disconnect user", q, "Cancel", "Disconnect", NULL) != WAPRAlternate)
-        return;
-    begin(T_KICK);
-    msg_u32(&rq, F_USER_ID, A.u[row].id);
-    submit(K_NONE, NULL, NULL, 0);
+    char q[260];
+    uint32_t who = A.u[row].id;
+    snprintf(q, sizeof q, "Disconnect %s? A ban also keeps their address and account from coming back.", A.u[row].nick);
+    int r = WMRunAlertPanel(A.scr, A.win, "Disconnect user", q, "Cancel", "Disconnect", "Ban...");
+    if (r == WAPRAlternate) {
+        begin(T_KICK);
+        msg_u32(&rq, F_USER_ID, who);
+        submit(K_NONE, NULL, NULL, 0);
+    } else if (r == WAPROther && A.conn) {
+        char *why = WMRunInputPanel(A.scr, A.win, "Ban", "Reason (for your own records):", "", "Ban", "Cancel");
+        if (why) {
+            begin(T_BAN);
+            msg_u32(&rq, F_USER_ID, who);
+            msg_str(&rq, F_TEXT, why);
+            submit(K_NONE, NULL, NULL, 0);
+            wfree(why);
+        }
+    }
 }
 
 /* ------------------------------------------------------------ files */
 
 static void show_path(void)
 {
-    char s[1100];
-    snprintf(s, sizeof s, "/%s", A.cwd);
+    char s[1300];
+    if (A.search[0])
+        snprintf(s, sizeof s, "Search: %s", A.search);
+    else if (A.note[0])
+        snprintf(s, sizeof s, "/%s   (%s)", A.cwd, A.note);
+    else
+        snprintf(s, sizeof s, "/%s", A.cwd);
     WMSetLabelText(A.pathl, s);
 }
 
@@ -848,6 +908,10 @@ static void files_up(WMWidget *w, void *d)
     (void)w; (void)d;
     char up[1024];
     snprintf(up, sizeof up, "%s", A.cwd);
+    if (A.search[0]) {                  /* "Up" from search results goes back to the folder */
+        reload_files(up);
+        return;
+    }
     char *s = strrchr(up, '/');
     if (s)
         *s = 0;
@@ -858,14 +922,21 @@ static void files_up(WMWidget *w, void *d)
 
 /* Downloads wait in the transfer list and start two at a time, because a
  * ticket from the server is only good for a minute. */
-static void queue_download(const char *remote, const char *local, const char *name, uint64_t size)
+static void queue_xfer(int upload, const char *remote, const char *local, const char *name, uint64_t size)
 {
     for (int i = 0; i < A.nx; i++)
-        if ((A.x[i]->state == XF_RUN || A.x[i]->state == XF_WAIT) && !strcmp(A.x[i]->local, local))
+        if ((A.x[i]->state == XF_RUN || A.x[i]->state == XF_WAIT) && A.x[i]->upload == upload && !strcmp(A.x[i]->local, local))
             return;
     Xfer *x = calloc(1, sizeof *x);
     x->id = ++A.next_xid;
+    x->upload = upload;
     x->state = XF_WAIT;
+    snprintf(x->remote_dir, sizeof x->remote_dir, "%s", remote);
+    char *cutat = strrchr(x->remote_dir, '/');
+    if (cutat)
+        *cutat = 0;
+    else
+        x->remote_dir[0] = 0;
     x->size = size;
     snprintf(x->remote, sizeof x->remote, "%s", remote);
     snprintf(x->local, sizeof x->local, "%s", local);
@@ -884,8 +955,17 @@ static void pump_queue(void)
         active += A.x[i]->state == XF_RUN || (A.x[i]->state == XF_WAIT && A.x[i]->asked);
     for (int i = 0; i < A.nx && active < 2; i++) {
         Xfer *x = A.x[i];
-        if (x->state != XF_WAIT || x->asked || x->upload)
+        if (x->state != XF_WAIT || x->asked)
             continue;
+        if (x->upload) {
+            begin(T_FILE_UPLOAD);
+            msg_str(&rq, F_PATH, x->remote);
+            msg_u64(&rq, F_SIZE, x->size);
+            submit(K_DL, NULL, NULL, (uint64_t)x->id);
+            x->asked = 1;
+            active++;
+            continue;
+        }
         char part[sizeof x->local + 8];
         struct stat sb;
         uint64_t have = 0;
@@ -920,8 +1000,8 @@ static void start_download(File *f)
             return;
         unlink(local);
     }
-    join_path(remote, sizeof remote, A.cwd, f->name);
-    queue_download(remote, local, f->name, f->size);
+    (void)remote;
+    queue_xfer(0, f->path, local, f->name, f->size);
     queue_changed();
 }
 
@@ -985,7 +1065,7 @@ static void walk_reply(const Msg *m, const char *remote, const char *local, int 
             char shown[256];
             const char *rel = strstr(r, A.cwd) == r && A.cwd[0] ? r + strlen(A.cwd) + 1 : r;
             snprintf(shown, sizeof shown, "%.250s", rel);
-            queue_download(r, lp, shown, size);
+            queue_xfer(0, r, lp, shown, size);
         }
     }
     walk_next();
@@ -998,7 +1078,7 @@ static void start_folder(File *f)
 {
     char local[2048], remote[1300];
     snprintf(local, sizeof local, "%s/%s", download_dir(), f->name);
-    join_path(remote, sizeof remote, A.cwd, f->name);
+    snprintf(remote, sizeof remote, "%s", f->path);
     walk_add(remote, local, 0);
     walk_next();
 }
@@ -1010,9 +1090,7 @@ static void files_open(WMWidget *w, void *d)
     if (row < 0 || row >= A.nf || !need_conn())
         return;
     if (A.f[row].dir) {
-        char p[1300];
-        join_path(p, sizeof p, A.cwd, A.f[row].name);
-        reload_files(p);
+        reload_files(A.f[row].path);
     } else if (!(A.perms & P_DOWNLOAD))
         WMRunAlertPanel(A.scr, A.win, "Kodiak", "You are not allowed to download from this server.", "OK", NULL, NULL);
     else
@@ -1034,6 +1112,40 @@ static void files_download(WMWidget *w, void *d)
         start_download(&A.f[row]);
 }
 
+/* Upload a folder: make each folder on the server (quietly, it may be
+ * there already), then queue every file. Hidden files and links are left
+ * out. */
+static int upload_tree(const char *local, const char *remote, int depth, int *count)
+{
+    DIR *d = opendir(local);
+    struct dirent *e;
+    if (!d)
+        return 0;
+    begin(T_FILE_MKDIR);
+    msg_str(&rq, F_PATH, remote);
+    submit(K_QUIET, NULL, NULL, 0);
+    while ((e = readdir(d)) && *count < 20000) {
+        char lp[4096], rp[1300], shown[256];
+        struct stat sb;
+        if (e->d_name[0] == '.' || strlen(e->d_name) > 255)
+            continue;
+        if (snprintf(lp, sizeof lp, "%s/%s", local, e->d_name) >= (int)sizeof lp || lstat(lp, &sb))
+            continue;
+        if (snprintf(rp, sizeof rp, "%s/%s", remote, e->d_name) >= (int)sizeof rp)
+            continue;
+        if (S_ISDIR(sb.st_mode) && depth < 24)
+            upload_tree(lp, rp, depth + 1, count);
+        else if (S_ISREG(sb.st_mode)) {
+            const char *rel = A.cwd[0] && strstr(rp, A.cwd) == rp ? rp + strlen(A.cwd) + 1 : rp;
+            snprintf(shown, sizeof shown, "%.250s", rel);
+            queue_xfer(1, rp, lp, shown, (uint64_t)sb.st_size);
+            (*count)++;
+        }
+    }
+    closedir(d);
+    return 1;
+}
+
 static void files_upload(WMWidget *w, void *d)
 {
     (void)w; (void)d;
@@ -1043,28 +1155,98 @@ static void files_upload(WMWidget *w, void *d)
         WMRunAlertPanel(A.scr, A.win, "Kodiak", "You are not allowed to upload to this server.", "OK", NULL, NULL);
         return;
     }
+    if (A.search[0])
+        reload_files(A.cwd);            /* uploads go to the folder, not into a list of search results */
     WMOpenPanel *panel = WMGetOpenPanel(A.scr);
-    WMSetFilePanelCanChooseDirectories(panel, False);
+    WMSetFilePanelCanChooseDirectories(panel, True);
     WMSetFilePanelCanChooseFiles(panel, True);
-    if (!WMRunModalFilePanelForDirectory(panel, A.win, getenv("HOME"), "Upload a file", NULL))
+    if (!WMRunModalFilePanelForDirectory(panel, A.win, getenv("HOME"), "Upload a file or a folder", NULL))
         return;
     char *path = WMGetFilePanelFileName(panel);
     struct stat sb;
-    if (!path || stat(path, &sb) || !S_ISREG(sb.st_mode)) {
-        WMRunAlertPanel(A.scr, A.win, "Upload", "Choose a regular file to upload.", "OK", NULL, NULL);
+    if (!path || stat(path, &sb) || !(S_ISREG(sb.st_mode) || S_ISDIR(sb.st_mode))) {
+        WMRunAlertPanel(A.scr, A.win, "Upload", "Choose a file or a folder to upload.", "OK", NULL, NULL);
         if (path)
             wfree(path);
         return;
     }
+    while (strlen(path) > 1 && path[strlen(path) - 1] == '/')
+        path[strlen(path) - 1] = 0;
     const char *name = strrchr(path, '/');
     name = name ? name + 1 : path;
     char remote[1300];
     join_path(remote, sizeof remote, A.cwd, name);
-    begin(T_FILE_UPLOAD);
-    msg_str(&rq, F_PATH, remote);
-    msg_u64(&rq, F_SIZE, (uint64_t)sb.st_size);
-    submit(K_UL, path, name, (uint64_t)sb.st_size);
+    if (S_ISDIR(sb.st_mode)) {
+        int count = 0;
+        if (!(A.perms & P_MKDIR))
+            WMRunAlertPanel(A.scr, A.win, "Upload", "You are not allowed to create folders on this server, so a folder cannot be uploaded.", "OK", NULL, NULL);
+        else if (*name && name[0] != '.') {
+            upload_tree(path, remote, 0, &count);
+            chat_note("Uploading the folder %s: %d file%s queued.", name, count, count == 1 ? "" : "s");
+            begin(T_PING);
+            submit(K_RELOAD_FILES, NULL, NULL, 0);      /* refresh once the folders have been made */
+        }
+    } else
+        queue_xfer(1, remote, path, name, (uint64_t)sb.st_size);
+    queue_changed();
     wfree(path);
+}
+
+/* Search the whole shared folder by name. */
+static void files_search(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (!need_conn())
+        return;
+    char *q = WMRunInputPanel(A.scr, A.win, "Search Files", "Find files and folders whose name contains:", A.search, "Search", "Cancel");
+    if (q && strlen(q) >= 2) {
+        begin(T_FILE_SEARCH);
+        msg_str(&rq, F_TEXT, q);
+        submit(K_SEARCH, q, NULL, 0);
+    }
+    if (q)
+        wfree(q);
+}
+
+/* Size, date and description of the selected item. */
+static void files_info(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    int row = WMGetListSelectedItemRow(A.files);
+    if (row < 0 || row >= A.nf || !need_conn())
+        return;
+    begin(T_FILE_INFO);
+    msg_str(&rq, F_PATH, A.f[row].path);
+    submit(K_INFO, A.f[row].path, NULL, (uint64_t)A.f[row].dir);
+}
+
+/* Shown after the reply has been handled, so no panel runs inside the network code. */
+static void show_info(void)
+{
+    char msg[900], sz[32], date[40];
+    time_t t = (time_t)A.info.when;
+    if (!A.info.ready)
+        return;
+    A.info.ready = 0;
+    human(A.info.size, sz, sizeof sz);
+    strftime(date, sizeof date, "%Y-%m-%d %H:%M", localtime(&t));
+    const char *name = strrchr(A.info.path, '/');
+    name = name ? name + 1 : A.info.path;
+    if (A.info.dir)
+        snprintf(msg, sizeof msg, "Folder, changed %s\n%s", date, A.info.text[0] ? A.info.text : "No description.");
+    else
+        snprintf(msg, sizeof msg, "%s, changed %s\n%s", sz, date, A.info.text[0] ? A.info.text : "No description.");
+    int can = (A.perms & (P_UPLOAD | P_DELETE)) != 0;
+    if (WMRunAlertPanel(A.scr, A.win, name, msg, "OK", can ? "Describe..." : NULL, NULL) != WAPRAlternate || !A.conn)
+        return;
+    char *text = WMRunInputPanel(A.scr, A.win, name, "Description (leave empty to remove it):", A.info.text, "Save", "Cancel");
+    if (text) {
+        begin(T_FILE_COMMENT);
+        msg_str(&rq, F_PATH, A.info.path);
+        msg_str(&rq, F_TEXT, text);
+        submit(K_NONE, NULL, NULL, 0);
+        wfree(text);
+    }
 }
 
 static void files_mkdir(WMWidget *w, void *d)
@@ -1094,7 +1276,7 @@ static void files_delete(WMWidget *w, void *d)
     snprintf(q, sizeof q, "Delete \"%s\" from the server? This cannot be undone.", A.f[row].name);
     if (WMRunAlertPanel(A.scr, A.win, "Delete", q, "Cancel", "Delete", NULL) != WAPRAlternate)
         return;
-    join_path(remote, sizeof remote, A.cwd, A.f[row].name);
+    snprintf(remote, sizeof remote, "%s", A.f[row].path);
     begin(T_FILE_DELETE);
     msg_str(&rq, F_PATH, remote);
     submit(K_RELOAD_FILES, NULL, NULL, 0);
@@ -1166,8 +1348,8 @@ static void draw_file(WMList *l, int index, Drawable d, char *text, int state, W
     strftime(date, sizeof date, "%Y-%m-%d %H:%M", localtime(&t));
     int dw = WMWidthOfString(A.font, "0000-00-00 00:00", 16);
     int sw = WMWidthOfString(A.font, sz, strlen(sz));
-    char name[264];
-    fit(f->dir ? A.bold : A.font, f->name, name, sizeof name, w - 28 - dw - 110);
+    char name[1310];
+    fit(f->dir ? A.bold : A.font, A.search[0] ? f->path : f->name, name, sizeof name, w - 28 - dw - 110);
     WMDrawString(A.scr, d, A.black, f->dir ? A.bold : A.font, x + 26, ty, name, strlen(name));
     WMDrawString(A.scr, d, A.dark, A.font, x + w - dw - 18 - sw, ty, sz, strlen(sz));
     WMDrawString(A.scr, d, A.dark, A.font, x + w - dw - 8, ty, date, strlen(date));
@@ -1379,34 +1561,6 @@ static void fill_xfers(void)
         WMSelectListItem(A.xlist, sel);
 }
 
-static void add_xfer(const Msg *m, int upload, const char *local, const char *name, uint64_t size)
-{
-    size_t l;
-    const uint8_t *tok = msg_get(m, F_TOKEN, &l);
-    if (!tok || l != 16)
-        return;
-    Xfer *x = calloc(1, sizeof *x);
-    x->id = ++A.next_xid;
-    x->upload = upload;
-    memcpy(x->token, tok, 16);
-    memcpy(x->fp, conn_fingerprint(A.conn), 32);
-    snprintf(x->host, sizeof x->host, "%s", A.host);
-    x->port = A.port;
-    snprintf(x->local, sizeof x->local, "%s", local);
-    snprintf(x->name, sizeof x->name, "%s", name);
-    snprintf(x->remote_dir, sizeof x->remote_dir, "%s", A.cwd);
-    x->size = size;
-    msg_get_u64(m, F_OFFSET, &x->offset);
-    if (x->offset > size)
-        x->offset = 0;
-    x->notify_fd = A.xpipe[1];
-    A.x = realloc(A.x, sizeof(Xfer *) * (A.nx + 1));
-    A.x[A.nx++] = x;
-    xfer_start(x);
-    fill_xfers();
-    update_status();
-}
-
 static void draw_xfer(WMList *l, int index, Drawable d, char *text, int state, WMRect *r)
 {
     (void)l; (void)text;
@@ -1556,7 +1710,8 @@ static void room_layout(void *self, WMNotification *n)
     int w = WMWidgetWidth(r->win), h = WMWidgetHeight(r->win);
     place(r->text, 8, 8, w - 24 - 130, h - 48);
     place(r->list, w - 138, 8, 130, h - 48);
-    place(r->in, 8, h - 32, w - 16, 24);
+    place(r->in, 8, h - 32, w - 16 - 70, 24);
+    place(r->talk, w - 68, h - 31, 62, 22);
 }
 
 static void room_destroy(Room *r)
@@ -1568,6 +1723,10 @@ static void room_destroy(Room *r)
         *pp = r->next;
     WMRemoveNotificationObserver(r);
     WMDestroyWidget(r->win);
+    if (A.talk_room == r->id) {
+        voice_talk(0);
+        A.talk_room = 0;
+    }
     free(r->m);
     free(r);
 }
@@ -1591,7 +1750,13 @@ static void room_send(void *self, WMNotification *n)
     if ((long)WMGetNotificationClientData(n) != WMReturnTextMovement)
         return;
     char *s = field(r->in);
-    if (*s && need_conn()) {
+    if (!strncmp(s, "/topic", 6) && (s[6] == ' ' || !s[6]) && need_conn()) {
+        begin(T_ROOM_TOPIC);
+        msg_u32(&rq, F_ROOM_ID, r->id);
+        msg_str(&rq, F_TEXT, s[6] ? s + 7 : "");
+        submit(K_NONE, NULL, NULL, 0);
+        WMSetTextFieldText(r->in, "");
+    } else if (*s && need_conn()) {
         int emote = !strncmp(s, "/me ", 4);
         begin(T_CHAT_SEND);
         msg_u32(&rq, F_ROOM_ID, r->id);
@@ -1603,6 +1768,71 @@ static void room_send(void *self, WMNotification *n)
     }
     wfree(s);
     WMSetFocusToWidget(r->in);
+}
+
+static void room_title(Room *r)
+{
+    char title[260];
+    if (r->topic[0])
+        snprintf(title, sizeof title, "Room - %s: %s", r->name, r->topic);
+    else
+        snprintf(title, sizeof title, "Room - %s", r->name);
+    WMSetWindowTitle(r->win, title);
+}
+
+/* The Talk switch: the microphone is live in one room at a time. */
+static void room_talk(WMWidget *w, void *data)
+{
+    Room *r = data;
+    int on = WMGetButtonSelected((WMButton *)w);
+    if (A.talk_room && A.talk_room != r->id)
+        for (Room *o = A.rooms; o; o = o->next)
+            if (o->id == A.talk_room)
+                WMSetButtonSelected(o->talk, False);
+    voice_talk(0);
+    A.talk_room = 0;
+    if (!on || !need_conn())
+        return;
+    if (voice_talk(1)) {
+        WMSetButtonSelected(r->talk, False);
+        WMRunAlertPanel(A.scr, r->win, "Voice", voice_error(), "OK", NULL, NULL);
+        return;
+    }
+    A.talk_room = r->id;
+}
+
+/* The voice engine has frames ready: pass them on to the room. */
+static void voice_ready(int fd, int mask, void *data)
+{
+    (void)mask; (void)data;
+    static Buf vb;
+    char drain[64];
+    uint8_t frame[400];
+    int n;
+    if (read(fd, drain, sizeof drain) < 0) { /* nothing to drain */ }
+    while ((n = voice_next_frame(frame, sizeof frame)) > 0) {
+        if (!A.conn || !A.talk_room)
+            continue;
+        msg_begin(&vb, T_VOICE, 0);
+        msg_u32(&vb, F_ROOM_ID, A.talk_room);
+        msg_put(&vb, F_AUDIO, frame, (size_t)n);
+        msg_end(&vb);
+        if (conn_send(A.conn, &vb)) {
+            A.dead = 1;
+            snprintf(A.dead_why, sizeof A.dead_why, "The connection to the server was lost.");
+            break;
+        }
+        User *me = find_user(A.myid);
+        if (me) {
+            int started = now_s() - me->spoke > 0.6;
+            me->spoke = A.last_voice = now_s();
+            if (started) {
+                WMRedisplayWidget(A.users);
+                for (Room *r = A.rooms; r; r = r->next)
+                    WMRedisplayWidget(r->list);
+            }
+        }
+    }
 }
 
 static Room *room_open(uint32_t id, const char *name)
@@ -1631,6 +1861,10 @@ static Room *room_open(uint32_t id, const char *name)
     WMHangData(r->list, r);
     r->in = WMCreateTextField(r->win);
     WMAddNotificationObserver(room_send, r, WMTextDidEndEditingNotification, r->in);
+    r->talk = WMCreateSwitchButton(r->win);
+    WMSetButtonText(r->talk, "Talk");
+    WMSetButtonAction(r->talk, room_talk, r);
+    WMSetButtonEnabled(r->talk, voice_available());
     WMSetViewNotifySizeChanges(WMWidgetView(r->win), True);
     WMAddNotificationObserver(room_layout, r, WMViewSizeDidChangeNotification, WMWidgetView(r->win));
     room_layout(r, NULL);
@@ -1641,7 +1875,7 @@ static Room *room_open(uint32_t id, const char *name)
     return r;
 }
 
-static void room_join(uint32_t id)
+static void room_join(uint32_t id, const char *password)
 {
     Room *r = find_room(id);
     if (r) {
@@ -1650,14 +1884,17 @@ static void room_join(uint32_t id)
     }
     begin(T_ROOM_JOIN);
     msg_u32(&rq, F_ROOM_ID, id);
+    if (password && *password)
+        msg_str(&rq, F_PASSWORD, password);
     submit(K_ROOMJOIN, NULL, NULL, 0);
 }
 
 static void got_room_join(const Msg *m)
 {
     uint32_t id = 0;
-    char *name = msg_dup_str(m, F_NAME);
+    char *name = msg_dup_str(m, F_NAME), *topic = msg_dup_str(m, F_TEXT);
     text_clean(name, 0);
+    text_clean(topic, 0);
     size_t pos = 0, l;
     uint16_t fid;
     const uint8_t *d;
@@ -1665,6 +1902,8 @@ static void got_room_join(const Msg *m)
         Room *r = find_room(id);
         if (!r)
             r = room_open(id, name);
+        snprintf(r->topic, sizeof r->topic, "%s", topic);
+        room_title(r);
         r->nm = 0;
         while (msg_next(m, &pos, &fid, &d, &l))
             if (fid == F_USER_ID && l == 4) {
@@ -1672,11 +1911,52 @@ static void got_room_join(const Msg *m)
                 r->m[r->nm++] = rd32(d);
             }
         room_fill(r);
-        char note[120];
-        snprintf(note, sizeof note, "You joined %s. Close this window to leave.", r->name);
-        text_note(r->text, note);
+        begin(T_CHAT_HISTORY);              /* what was said before we came in */
+        msg_u32(&rq, F_ROOM_ID, id);
+        submit(K_HISTORY, NULL, NULL, 0);
     }
     free(name);
+    free(topic);
+}
+
+/* Earlier lines of the main chat or of a room, shown when we arrive. */
+static void got_history(const Msg *m)
+{
+    uint32_t rid = 0;
+    size_t pos = 0, l;
+    uint16_t id;
+    const uint8_t *d;
+    int lines = 0;
+    msg_get_u32(m, F_ROOM_ID, &rid);
+    Room *r = rid ? find_room(rid) : NULL;
+    WMText *t = rid ? (r ? r->text : NULL) : A.chat;
+    if (!t)
+        return;
+    while (msg_next(m, &pos, &id, &d, &l)) {
+        if (id != F_LINE || l < 11)
+            continue;
+        size_t nl = rd16(d + 9);
+        if (11 + nl > l || nl > 99)
+            continue;
+        char nick[100], *text = malloc(l - 11 - nl + 1);
+        memcpy(nick, d + 11, nl);
+        nick[nl] = 0;
+        memcpy(text, d + 11 + nl, l - 11 - nl);
+        text[l - 11 - nl] = 0;
+        text_clean(nick, 0);
+        text_clean(text, 0);
+        if (!lines++ && !rid)
+            text_note(t, "Earlier:");
+        chat_line(t, nick, text, d[8] == 1, 0, rd64(d));
+        free(text);
+    }
+    if (r) {
+        char note[200];
+        snprintf(note, sizeof note, "You joined %s. Close this window to leave.%s", r->name,
+                 voice_available() ? " Tick Talk to speak." : "");
+        text_note(t, note);
+    } else if (lines)
+        text_note(t, "Now:");
 }
 
 static void rooms_refresh(void)
@@ -1699,7 +1979,8 @@ static void got_rooms(const Msg *m)
             RoomInfo *r = &A.rl[A.nrl++];
             memset(r, 0, sizeof *r);
             r->id = rd32(d);
-            r->count = rd32(d + 4);
+            r->count = rd32(d + 4) & ~FLAG_TOP;
+            r->locked = (rd32(d + 4) & FLAG_TOP) != 0;
             memcpy(r->name, d + 8, l - 8 < sizeof r->name - 1 ? l - 8 : sizeof r->name - 1);
             text_clean(r->name, 0);
         }
@@ -1709,7 +1990,7 @@ static void got_rooms(const Msg *m)
     WMClearList(A.rlist);
     for (int i = 0; i < A.nrl; i++) {
         char line[120];
-        snprintf(line, sizeof line, "%s   (%u)", A.rl[i].name, A.rl[i].count);
+        snprintf(line, sizeof line, "%s   (%u)%s", A.rl[i].name, A.rl[i].count, A.rl[i].locked ? "   private" : "");
         WMAddListItem(A.rlist, line);
     }
     if (sel >= 0 && sel < A.nrl)
@@ -1720,8 +2001,16 @@ static void rooms_join(WMWidget *w, void *d)
 {
     (void)w; (void)d;
     int row = WMGetListSelectedItemRow(A.rlist);
-    if (row >= 0 && row < A.nrl && need_conn())
-        room_join(A.rl[row].id);
+    if (row < 0 || row >= A.nrl || !need_conn())
+        return;
+    if (A.rl[row].locked && !find_room(A.rl[row].id)) {
+        char *pw = WMRunInputPanel(A.scr, A.rwin, A.rl[row].name, "This room is private. Its password:", "", "Join", "Cancel");
+        if (pw && *pw)
+            room_join(A.rl[row].id, pw);
+        if (pw)
+            wfree(pw);
+    } else
+        room_join(A.rl[row].id, NULL);
 }
 
 static void rooms_new(WMWidget *w, void *d)
@@ -1735,9 +2024,16 @@ static void rooms_new(WMWidget *w, void *d)
     }
     char *name = WMRunInputPanel(A.scr, A.rwin ? A.rwin : A.win, "New Room", "Name for the room:", "", "Create", "Cancel");
     if (name && *name) {
-        begin(T_ROOM_CREATE);
-        msg_str(&rq, F_NAME, name);
-        submit(K_ROOMCREATE, NULL, NULL, 0);
+        char *pw = WMRunInputPanel(A.scr, A.rwin ? A.rwin : A.win, name,
+                                   "Password, to make it private (leave empty for an open room):", "", "Create", "Cancel");
+        if (pw) {
+            begin(T_ROOM_CREATE);
+            msg_str(&rq, F_NAME, name);
+            if (*pw)
+                msg_str(&rq, F_PASSWORD, pw);
+            submit(K_ROOMCREATE, NULL, NULL, 0);
+            wfree(pw);
+        }
     }
     if (name)
         wfree(name);
@@ -1995,7 +2291,8 @@ static void got_accounts(const Msg *m)
     WMClearList(A.alist);
     for (int i = 0; i < A.nac; i++) {
         char line[80];
-        snprintf(line, sizeof line, "%s%s", A.ac[i].name, (A.ac[i].perms & P_ACCOUNTS) ? "  (admin)" : "");
+        snprintf(line, sizeof line, "%s%s", A.ac[i].name,
+                 (A.ac[i].perms & FLAG_TOP) ? "  (waiting)" : (A.ac[i].perms & P_ACCOUNTS) ? "  (admin)" : "");
         WMAddListItem(A.alist, line);
     }
 }
@@ -2097,6 +2394,7 @@ static void show_accounts(WMWidget *w, void *d)
     WMResizeWidget(A.awin, 540, 372);
     WMSetWindowCloseAction(A.awin, accounts_close, NULL);
     label(A.awin, "Accounts", 12, 8, 150, A.bold);
+    WMSetLabelTextColor(label(A.awin, "Select a waiting account and press Save to approve it.", 190, 8, 340, A.small), A.dark);
     A.alist = WMCreateList(A.awin);
     place(A.alist, 12, 28, 170, 296);
     WMSetListAction(A.alist, acct_select, NULL);
@@ -2313,6 +2611,556 @@ static void show_profile(WMWidget *w, void *d)
     WMSetFocusToWidget(A.pnick);
 }
 
+/* ------------------------------------------------------------ speech (Zack, or any command that speaks its argument) */
+
+static int in_path(const char *cmd)
+{
+    char try[1100];
+    const char *path = getenv("PATH"), *p = path ? path : "/usr/local/bin:/usr/bin:/bin";
+    if (strchr(cmd, '/'))
+        return access(cmd, X_OK) == 0;
+    while (*p) {
+        size_t n = strcspn(p, ":");
+        snprintf(try, sizeof try, "%.*s/%s", (int)n, p, cmd);
+        if (access(try, X_OK) == 0)
+            return 1;
+        p += n + (p[n] == ':');
+    }
+    return 0;
+}
+
+/* Runs the speech command with the text as its last argument. The text is
+ * reduced to plain words first: it comes from other people, and it must
+ * not be read as an option or as markup by the program that speaks it. */
+static int say(const char *text, int force)
+{
+    static double last;
+    char clean[240], cmdline[300], *argv[16];
+    char *on = WMGetUDStringForKey(A.ud, "Speak"), *cmd = WMGetUDStringForKey(A.ud, "SpeakCommand");
+    int n = 0, argc = 0;
+    if (!force && (!on || strcasecmp(on, "YES") || now_s() - last < 2.0))
+        return 0;                               /* off, or still busy with the last one */
+    for (const unsigned char *p = (const unsigned char *)text; *p && n < (int)sizeof clean - 1; p++) {
+        int keep = (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || strchr(".,!?'", *p);
+        if (keep)
+            clean[n++] = (char)*p;
+        else if (n && clean[n - 1] != ' ')
+            clean[n++] = ' ';
+    }
+    clean[n] = 0;
+    snprintf(cmdline, sizeof cmdline, "%s", cmd && *cmd ? cmd : "zack");
+    for (char *tok = strtok(cmdline, " "); tok && argc < 14; tok = strtok(NULL, " "))
+        argv[argc++] = tok;
+    if (!n || !argc || !in_path(argv[0]))
+        return -1;
+    argv[argc++] = clean;
+    argv[argc] = NULL;
+    last = now_s();
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (fork() == 0) {
+            int nul = open("/dev/null", O_RDWR);
+            if (nul >= 0) {
+                dup2(nul, 0);
+                dup2(nul, 1);
+                dup2(nul, 2);
+            }
+            setsid();
+            execvp(argv[0], argv);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (pid > 0)
+        waitpid(pid, NULL, 0);
+    return 0;
+}
+
+static void speak(const char *fmt, ...)
+{
+    char buf[300];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    say(buf, 0);
+}
+
+static void speech_close(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (A.swin) {
+        WMDestroyWidget(A.swin);
+        A.swin = NULL;
+    }
+}
+
+static void speech_store(void)
+{
+    char *cmd = field(A.scmd);
+    WMSetUDStringForKey(A.ud, WMGetButtonSelected(A.son) ? "YES" : "NO", "Speak");
+    WMSetUDStringForKey(A.ud, *cmd ? cmd : "zack", "SpeakCommand");
+    WMSynchronizeUserDefaults(A.ud);
+    wfree(cmd);
+}
+
+static void speech_test(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    speech_store();
+    if (say("Kodiak here. You have a new message.", 1) < 0)
+        WMRunAlertPanel(A.scr, A.swin, "Speech", "That command was not found. Install it, or give its full path.", "OK", NULL, NULL);
+}
+
+static void speech_save(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    speech_store();
+    speech_close(NULL, NULL);
+}
+
+static void show_speech(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (A.swin) {
+        XMapRaised(A.dpy, WMWidgetXID(A.swin));
+        return;
+    }
+    char *on = WMGetUDStringForKey(A.ud, "Speak"), *cmd = WMGetUDStringForKey(A.ud, "SpeakCommand");
+    A.swin = WMCreateWindowWithStyle(A.scr, "speech", WMTitledWindowMask | WMClosableWindowMask);
+    WMSetWindowTitle(A.swin, "Speech");
+    WMResizeWidget(A.swin, 380, 150);
+    WMSetWindowCloseAction(A.swin, speech_close, NULL);
+    A.son = WMCreateSwitchButton(A.swin);
+    WMSetButtonText(A.son, "Read out private messages, mentions and arrivals");
+    place(A.son, 12, 12, 356, 20);
+    WMSetButtonSelected(A.son, on && !strcasecmp(on, "YES"));
+    WMSetLabelTextAlignment(label(A.swin, "Command:", 8, 46, 70, NULL), WARight);
+    A.scmd = WMCreateTextField(A.swin);
+    place(A.scmd, 84, 42, 284, 24);
+    WMSetTextFieldText(A.scmd, cmd && *cmd ? cmd : "zack");
+    WMSetLabelTextColor(label(A.swin, "The words go at the end. Try: zack --voice robot", 84, 70, 290, A.small), A.dark);
+    place(button(A.swin, "Test", speech_test), 12, 112, 80, 26);
+    place(button(A.swin, "Save", speech_save), 282, 112, 86, 26);
+    place(button(A.swin, "Cancel", speech_close), 188, 112, 86, 26);
+    show_window(A.swin);
+}
+
+/* ------------------------------------------------------------ members, and messages left for people who are away */
+
+static void mail_close(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (A.mwin) {
+        WMDestroyWidget(A.mwin);
+        A.mwin = NULL;
+    }
+}
+
+static void mail_show(const char *from, const char *text, uint64_t when)
+{
+    char head[160], date[48];
+    time_t t = (time_t)when;
+    int fresh = !A.mwin;
+    if (!A.mwin) {
+        A.mwin = WMCreateWindowWithStyle(A.scr, "mail", WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask);
+        WMSetWindowTitle(A.mwin, "Messages Left for You");
+        WMResizeWidget(A.mwin, 440, 300);
+        WMSetWindowCloseAction(A.mwin, mail_close, NULL);
+        A.mtext = WMCreateText(A.mwin);
+        WMSetTextHasVerticalScroller(A.mtext, True);
+        WMSetTextEditable(A.mtext, False);
+        WMSetTextRelief(A.mtext, WRSunken);
+        place(A.mtext, 8, 8, 424, 284);
+        show_window(A.mwin);
+    }
+    strftime(date, sizeof date, "%A %B %d at %H:%M", localtime(&t));
+    snprintf(head, sizeof head, fresh ? "From %s, %s" : "\n \nFrom %s, %s", from, date);
+    char *body = malloc(strlen(text) + 2);
+    sprintf(body, "\n%s", text);
+    WMFreezeText(A.mtext);
+    text_add(A.mtext, A.bold, A.blue, head);
+    text_add(A.mtext, A.font, A.black, body);
+    text_end(A.mtext);
+    free(body);
+}
+
+static void members_reload(void)
+{
+    if (!A.conn || !A.memwin)
+        return;
+    begin(T_MEMBER_LIST);
+    submit(K_MEMBERS, NULL, NULL, 0);
+}
+
+static void got_members(const Msg *m)
+{
+    size_t pos = 0, l;
+    uint16_t id;
+    const uint8_t *d;
+    A.nmem = 0;
+    while (msg_next(m, &pos, &id, &d, &l))
+        if (id == F_ACCOUNT && l > 4 && l - 4 < sizeof A.mem[0].name) {
+            A.mem = realloc(A.mem, sizeof(Acct) * (A.nmem + 1));
+            memset(&A.mem[A.nmem], 0, sizeof(Acct));
+            A.mem[A.nmem].perms = rd32(d);              /* 1 = online right now */
+            memcpy(A.mem[A.nmem].name, d + 4, l - 4);
+            text_clean(A.mem[A.nmem++].name, 0);
+        }
+    if (!A.memwin)
+        return;
+    WMClearList(A.memlist);
+    for (int i = 0; i < A.nmem; i++)
+        WMAddListItem(A.memlist, A.mem[i].name);
+}
+
+static void draw_member_row(WMList *l, int index, Drawable d, char *text, int state, WMRect *r)
+{
+    (void)l;
+    draw_row_bg(d, state, r);
+    if (index < 0 || index >= A.nmem)
+        return;
+    int on = A.mem[index].perms & 1;
+    if (on)
+        XFillArc(A.dpy, d, WMColorGC(A.green), r->pos.x + 6, r->pos.y + (r->size.height - 9) / 2, 9, 9, 0, 360 * 64);
+    else
+        XDrawArc(A.dpy, d, WMColorGC(A.dark), r->pos.x + 6, r->pos.y + (r->size.height - 9) / 2, 8, 8, 0, 360 * 64);
+    WMDrawString(A.scr, d, on ? A.black : A.dark, A.font, r->pos.x + 22,
+                 r->pos.y + (r->size.height - (int)WMFontHeight(A.font)) / 2, text, strlen(text));
+}
+
+static void members_message(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    int row = WMGetListSelectedItemRow(A.memlist);
+    char q[160], done[160];
+    if (row < 0 || row >= A.nmem || !need_conn())
+        return;
+    snprintf(q, sizeof q, "Message for %s (they get it at once, or when they next log in):", A.mem[row].name);
+    char *text = WMRunInputPanel(A.scr, A.memwin, "Leave a Message", q, "", "Send", "Cancel");
+    if (text && *text) {
+        snprintf(done, sizeof done, "Your message for %s is on its way.", A.mem[row].name);
+        begin(T_MAIL_SEND);
+        msg_str(&rq, F_LOGIN, A.mem[row].name);
+        msg_str(&rq, F_TEXT, text);
+        submit(K_SAY, done, NULL, 0);
+    }
+    if (text)
+        wfree(text);
+}
+
+static void members_close(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (A.memwin) {
+        WMDestroyWidget(A.memwin);
+        A.memwin = NULL;
+    }
+}
+
+static void members_refresh(WMWidget *w, void *d) { (void)w; (void)d; members_reload(); }
+
+static void show_members(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (!need_conn())
+        return;
+    if (A.memwin) {
+        XMapRaised(A.dpy, WMWidgetXID(A.memwin));
+        members_reload();
+        return;
+    }
+    A.memwin = WMCreateWindowWithStyle(A.scr, "members", WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask);
+    WMSetWindowTitle(A.memwin, "Members");
+    WMResizeWidget(A.memwin, 280, 320);
+    WMSetWindowCloseAction(A.memwin, members_close, NULL);
+    label(A.memwin, "Everyone with an account. Green means online.", 12, 8, 260, A.small);
+    A.memlist = WMCreateList(A.memwin);
+    WMSetListUserDrawProc(A.memlist, draw_member_row);
+    WMSetListUserDrawItemHeight(A.memlist, 20);
+    place(A.memlist, 12, 30, 256, 242);
+    WMSetListDoubleAction(A.memlist, members_message, NULL);
+    place(button(A.memwin, "Leave Message...", members_message), 12, 282, 140, 26);
+    place(button(A.memwin, "Refresh", members_refresh), 188, 282, 80, 26);
+    show_window(A.memwin);
+    members_reload();
+}
+
+/* ------------------------------------------------------------ your own account: register, change password */
+
+static void passwd_close(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (A.pwwin) {
+        WMDestroyWidget(A.pwwin);
+        A.pwwin = NULL;
+    }
+}
+
+static void passwd_save(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    char *old = field(A.pwold), *new1 = field(A.pwnew), *new2 = field(A.pwnew2);
+    if (strcmp(new1, new2))
+        WMRunAlertPanel(A.scr, A.pwwin, "Password", "The two new passwords are not the same.", "OK", NULL, NULL);
+    else if (strlen(new1) < 8)
+        WMRunAlertPanel(A.scr, A.pwwin, "Password", "Use at least 8 characters.", "OK", NULL, NULL);
+    else if (need_conn()) {
+        begin(T_PASSWD);
+        msg_str(&rq, F_PASSWORD, old);
+        msg_str(&rq, F_NEW_PASSWORD, new1);
+        submit(K_SAY, "Your password has been changed.", NULL, 0);
+        passwd_close(NULL, NULL);
+    }
+    memset(old, 0, strlen(old));
+    memset(new1, 0, strlen(new1));
+    memset(new2, 0, strlen(new2));
+    wfree(old);
+    wfree(new1);
+    wfree(new2);
+}
+
+static void show_passwd(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    static const char *names[] = { "Current:", "New:", "New again:" };
+    WMTextField **f[] = { &A.pwold, &A.pwnew, &A.pwnew2 };
+    if (!need_conn())
+        return;
+    if (A.pwwin) {
+        XMapRaised(A.dpy, WMWidgetXID(A.pwwin));
+        return;
+    }
+    A.pwwin = WMCreateWindowWithStyle(A.scr, "password", WMTitledWindowMask | WMClosableWindowMask);
+    WMSetWindowTitle(A.pwwin, "Change Password");
+    WMResizeWidget(A.pwwin, 330, 150);
+    WMSetWindowCloseAction(A.pwwin, passwd_close, NULL);
+    for (int i = 0; i < 3; i++) {
+        WMSetLabelTextAlignment(label(A.pwwin, names[i], 8, 16 + i * 30, 84, NULL), WARight);
+        *f[i] = WMCreateTextField(A.pwwin);
+        place(*f[i], 98, 12 + i * 30, 220, 24);
+        WMSetTextFieldSecure(*f[i], True);
+    }
+    place(button(A.pwwin, "Change", passwd_save), 232, 112, 86, 26);
+    place(button(A.pwwin, "Cancel", passwd_close), 138, 112, 86, 26);
+    show_window(A.pwwin);
+    WMSetFocusToWidget(A.pwold);
+}
+
+/* "Register" in the connect window: ask the server for a new account
+ * with the login and password typed there. */
+static void register_go(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    char *host = field(A.fhost), *port = field(A.fport), *login = field(A.flogin), *pass = field(A.fpass);
+    int p = atoi(port);
+    if (p <= 0 || p > 65535)
+        p = K_DEFAULT_PORT;
+    if (!*host || !*login || strlen(pass) < 8) {
+        WMRunAlertPanel(A.scr, A.cwin, "Register",
+                        "Fill in the address, the login name you would like and a password of at least 8 characters, then press Register.",
+                        "OK", NULL, NULL);
+    } else {
+        Conn *c = open_trusted(host, p, A.cwin);
+        if (c) {
+            Buf b = { 0 }, store = { 0 };
+            Msg m;
+            msg_begin(&b, T_REGISTER, 1);
+            msg_str(&b, F_LOGIN, login);
+            msg_str(&b, F_PASSWORD, pass);
+            msg_end(&b);
+            if (conn_send(c, &b) || conn_read_frame(c, &store, &m))
+                WMRunAlertPanel(A.scr, A.cwin, "Register", "The server did not answer.", "OK", NULL, NULL);
+            else {
+                char *t = msg_dup_str(&m, F_TEXT);
+                text_clean(t, 0);
+                WMRunAlertPanel(A.scr, A.cwin, m.type == T_ERROR ? "Could not register" : "Registered",
+                                *t ? t : "Done.", "OK", NULL, NULL);
+                free(t);
+            }
+            buf_free(&b);
+            buf_free(&store);
+            conn_close(c);
+        }
+    }
+    memset(pass, 0, strlen(pass));
+    wfree(host); wfree(port); wfree(login); wfree(pass);
+}
+
+/* ------------------------------------------------------------ administrators: bans and the server log */
+
+static void bans_reload(void)
+{
+    if (!A.conn || !A.bwin)
+        return;
+    begin(T_BAN_LIST);
+    submit(K_BANS, NULL, NULL, 0);
+}
+
+static void got_bans(const Msg *m)
+{
+    size_t pos = 0, l;
+    uint16_t id;
+    const uint8_t *d;
+    A.nbans = 0;
+    while (msg_next(m, &pos, &id, &d, &l)) {
+        if (id != F_BAN || l < 9)
+            continue;
+        A.bans = realloc(A.bans, sizeof A.bans[0] * (A.nbans + 1));
+        A.bans[A.nbans].when = rd64(d);
+        /* five lines: address, account, nickname, reason, who did it */
+        char raw[500], *part[5] = { "", "", "", "", "" };
+        size_t n = l - 8 < sizeof raw - 1 ? l - 8 : sizeof raw - 1;
+        memcpy(raw, d + 8, n);
+        raw[n] = 0;
+        text_clean(raw, 1);
+        int k = 0;
+        for (char *tok = raw; tok && k < 5; k++) {
+            char *nl = strchr(tok, '\n');
+            if (nl)
+                *nl = 0;
+            part[k] = tok;
+            tok = nl ? nl + 1 : NULL;
+        }
+        snprintf(A.bans[A.nbans].line, sizeof A.bans[0].line, "%s   %s%s%s   by %s%s%s", part[2], part[0],
+                 *part[1] ? ", account " : "", part[1], part[4], *part[3] ? ": " : "", part[3]);
+        A.nbans++;
+    }
+    if (!A.bwin)
+        return;
+    WMClearList(A.blist);
+    for (int i = 0; i < A.nbans; i++)
+        WMAddListItem(A.blist, A.bans[i].line);
+}
+
+static void bans_lift(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    int row = WMGetListSelectedItemRow(A.blist);
+    if (row < 0 || row >= A.nbans || !need_conn())
+        return;
+    begin(T_UNBAN);
+    msg_u64(&rq, F_TIME, A.bans[row].when);
+    submit(K_NONE, NULL, NULL, 0);
+    bans_reload();
+}
+
+static void bans_close(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (A.bwin) {
+        WMDestroyWidget(A.bwin);
+        A.bwin = NULL;
+    }
+}
+
+static void show_bans(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (!need_conn())
+        return;
+    if (!(A.perms & P_KICK)) {
+        WMRunAlertPanel(A.scr, A.win, "Bans", "Only administrators can see the ban list.", "OK", NULL, NULL);
+        return;
+    }
+    if (A.bwin) {
+        XMapRaised(A.dpy, WMWidgetXID(A.bwin));
+        bans_reload();
+        return;
+    }
+    A.bwin = WMCreateWindowWithStyle(A.scr, "bans", WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask);
+    WMSetWindowTitle(A.bwin, "Bans");
+    WMResizeWidget(A.bwin, 520, 280);
+    WMSetWindowCloseAction(A.bwin, bans_close, NULL);
+    label(A.bwin, "To ban someone, select them in the user list and press Kick.", 12, 8, 480, A.small);
+    A.blist = WMCreateList(A.bwin);
+    place(A.blist, 12, 30, 496, 202);
+    place(button(A.bwin, "Lift Ban", bans_lift), 12, 242, 100, 26);
+    show_window(A.bwin);
+    bans_reload();
+}
+
+static void log_reload(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (!A.conn || !A.lwin)
+        return;
+    begin(T_LOG_GET);
+    submit(K_LOG, NULL, NULL, 0);
+}
+
+static void got_log(const Msg *m)
+{
+    size_t pos = 0, l;
+    uint16_t id;
+    const uint8_t *d;
+    const uint8_t **line = NULL;
+    size_t *len = NULL;
+    int n = 0;
+    if (!A.lwin)
+        return;
+    while (msg_next(m, &pos, &id, &d, &l)) {
+        if (id != F_LINE || l < 11 || 11 + (size_t)rd16(d + 9) > l)
+            continue;
+        line = realloc(line, sizeof *line * (size_t)(n + 1));
+        len = realloc(len, sizeof *len * (size_t)(n + 1));
+        line[n] = d;
+        len[n++] = l;
+    }
+    WMFreezeText(A.ltext);
+    WMClearText(A.ltext);
+    for (int i = n - 1; i >= 0; i--) {             /* newest at the top */
+        size_t nl = rd16(line[i] + 9), tl = len[i] - 11 - nl;
+        char when[40], *text = malloc(tl + 1);
+        time_t t = (time_t)rd64(line[i]);
+        strftime(when, sizeof when, i == n - 1 ? "%b %d %H:%M:%S  " : "\n%b %d %H:%M:%S  ", localtime(&t));
+        memcpy(text, line[i] + 11 + nl, tl);
+        text[tl] = 0;
+        text_clean(text, 0);
+        text_add(A.ltext, A.small, A.dark, when);
+        text_add(A.ltext, A.font, A.black, text);
+        free(text);
+    }
+    WMThawText(A.ltext);
+    free(line);
+    free(len);
+}
+
+static void log_close(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (A.lwin) {
+        WMDestroyWidget(A.lwin);
+        A.lwin = NULL;
+    }
+}
+
+static void show_log(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (!need_conn())
+        return;
+    if (!(A.perms & P_ACCOUNTS)) {
+        WMRunAlertPanel(A.scr, A.win, "Server Log", "Only administrators can read the server log.", "OK", NULL, NULL);
+        return;
+    }
+    if (!A.lwin) {
+        A.lwin = WMCreateWindowWithStyle(A.scr, "log", WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask);
+        WMSetWindowTitle(A.lwin, "Server Log");
+        WMResizeWidget(A.lwin, 560, 360);
+        WMSetWindowCloseAction(A.lwin, log_close, NULL);
+        A.ltext = WMCreateText(A.lwin);
+        WMSetTextHasVerticalScroller(A.ltext, True);
+        WMSetTextEditable(A.ltext, False);
+        WMSetTextRelief(A.ltext, WRSunken);
+        place(A.ltext, 8, 8, 544, 308);
+        place(button(A.lwin, "Refresh", log_reload), 472, 324, 80, 26);
+        show_window(A.lwin);
+    } else
+        XMapRaised(A.dpy, WMWidgetXID(A.lwin));
+    log_reload(NULL, NULL);
+}
+
 /* ------------------------------------------------------------ replies and events */
 
 static void parse_user(const uint8_t *d, size_t l, User *u)
@@ -2344,37 +3192,66 @@ static void got_users(const Msg *m)
     fill_users();
 }
 
-static void got_files(const Msg *m, const char *path)
+/* A name from the network is only used as a name: one path component,
+ * not hidden, clean text. */
+static int safe_name(const char *name, size_t len)
+{
+    char check[256];
+    if (len == 0 || len > 255 || name[0] == '.' || memchr(name, '/', len) || memchr(name, 0, len))
+        return 0;
+    memcpy(check, name, len);
+    check[len] = 0;
+    text_clean(check, 0);
+    return !memcmp(check, name, len);
+}
+
+/* A folder listing, or (with `query`) search results, whose names are
+ * whole paths; every part of such a path gets the same check. */
+static void got_files(const Msg *m, const char *path, const char *query)
 {
     size_t pos = 0, l;
     uint16_t id;
     const uint8_t *d;
+    char *note = msg_dup_str(m, F_TEXT);
     A.nf = 0;
     WMClearList(A.files);
     while (msg_next(m, &pos, &id, &d, &l)) {
-        if (id != F_ENTRY || l < 18 || l - 17 > 255)
+        if (id != F_ENTRY || l < 18 || l - 17 >= sizeof A.f[0].path)
             continue;
         File f;
+        const char *raw = (const char *)d + 17;
+        size_t n = l - 17, start = 0;
+        int ok = 1;
         memset(&f, 0, sizeof f);
         f.dir = d[0] == 1;
         f.size = rd64(d + 1);
         f.mtime = rd64(d + 9);
-        memcpy(f.name, d + 17, l - 17);
-        /* Never trust a name from the network as a path: no separators, no dot names. */
-        if (strchr(f.name, '/') || f.name[0] == '.' || strlen(f.name) != l - 17)
+        for (size_t i = 0; i <= n && ok; i++)
+            if (i == n || raw[i] == '/') {
+                ok = (query || i == n) && safe_name(raw + start, i - start);
+                if (i == n)
+                    memcpy(f.name, raw + start, i - start);
+                start = i + 1;
+            }
+        if (!ok)
             continue;
-        char shown[256];
-        memcpy(shown, f.name, sizeof shown);
-        text_clean(shown, 0);
-        if (strcmp(shown, f.name))
-            continue;                   /* not valid text: not a name we will create on disk */
+        if (query)
+            memcpy(f.path, raw, n);
+        else
+            join_path(f.path, sizeof f.path, path, f.name);
         A.f = realloc(A.f, sizeof(File) * (A.nf + 1));
         A.f[A.nf++] = f;
         WMAddListItem(A.files, f.name);
     }
     snprintf(A.cwd, sizeof A.cwd, "%s", path);
+    snprintf(A.search, sizeof A.search, "%s", query ? query : "");
+    text_clean(note, 0);
+    snprintf(A.note, sizeof A.note, "%s", query ? "" : note);
+    free(note);
     show_path();
-    WMSetButtonEnabled(A.bup, A.cwd[0] != 0);
+    WMSetButtonEnabled(A.bup, A.cwd[0] != 0 || A.search[0]);
+    if (query && !A.nf)
+        alert("Nothing on the server has \"%s\" in its name.", query);
 }
 
 static void got_news(const Msg *m)
@@ -2472,6 +3349,9 @@ static void on_reply(const Msg *m, Pending *p)
             update_status();
         } else if (p->kind == K_WALK)
             walk_reply(NULL, p->a, p->b, (int)p->n);
+        else if (p->kind == K_QUIET) {
+            /* expected to fail sometimes (a folder that is already there) */
+        }
         else if (p->kind == K_AVATAR) {
             A.av_pending -= A.av_pending > 0;
             fetch_avatars();
@@ -2483,7 +3363,7 @@ static void on_reply(const Msg *m, Pending *p)
     }
     switch (p->kind) {
     case K_USERS: got_users(m); break;
-    case K_FILES: got_files(m, p->a); break;
+    case K_FILES: got_files(m, p->a, NULL); break;
     case K_RELOAD_FILES: reload_files(A.cwd); break;
     case K_NEWS: got_news(m); break;
     case K_NEWSGET: got_post(m); break;
@@ -2498,7 +3378,8 @@ static void on_reply(const Msg *m, Pending *p)
             memcpy(x->fp, conn_fingerprint(A.conn), 32);
             snprintf(x->host, sizeof x->host, "%s", A.host);
             x->port = A.port;
-            msg_get_u64(m, F_SIZE, &x->size);
+            if (!x->upload)
+                msg_get_u64(m, F_SIZE, &x->size);
             msg_get_u64(m, F_OFFSET, &x->offset);
             if (x->offset > x->size)
                 x->offset = 0;
@@ -2512,7 +3393,7 @@ static void on_reply(const Msg *m, Pending *p)
     case K_ROOMCREATE: {
         uint32_t rid = 0;
         if (msg_get_u32(m, F_ROOM_ID, &rid))
-            room_join(rid);
+            room_join(rid, NULL);
         break;
     }
     case K_AVATAR: {
@@ -2529,9 +3410,26 @@ static void on_reply(const Msg *m, Pending *p)
         fetch_avatars();
         break;
     }
+    case K_HISTORY: got_history(m); break;
+    case K_MEMBERS: got_members(m); break;
+    case K_BANS: got_bans(m); break;
+    case K_LOG: got_log(m); break;
     case K_ACCTS: got_accounts(m); break;
     case K_RELOAD_ACCTS: accounts_reload(); break;
-    case K_UL: add_xfer(m, 1, p->a, p->b, p->n); break;
+    case K_SAY: alert("%s", p->a ? p->a : "Done."); break;
+    case K_SEARCH: got_files(m, A.cwd, p->a); break;
+    case K_INFO: {
+        char *text = msg_dup_str(m, F_TEXT);
+        A.info.ready = 1;
+        A.info.dir = (int)p->n;
+        A.info.size = A.info.when = 0;
+        msg_get_u64(m, F_SIZE, &A.info.size);
+        msg_get_u64(m, F_TIME, &A.info.when);
+        snprintf(A.info.path, sizeof A.info.path, "%s", p->a);
+        snprintf(A.info.text, sizeof A.info.text, "%s", text);
+        free(text);
+        break;
+    }
     }
 }
 
@@ -2539,7 +3437,7 @@ static void on_frame(const Msg *m, void *ud)
 {
     (void)ud;
     if (m->txn) {
-        for (int i = 0; i < 64; i++)
+        for (int i = 0; i < PENDING_MAX; i++)
             if (A.pend[i].txn == m->txn) {
                 Pending p = A.pend[i];
                 A.pend[i].txn = 0;
@@ -2577,6 +3475,8 @@ static void on_frame(const Msg *m, void *ud)
             break;
         }
         chat_line(A.chat, nick, text, emote, uid == A.myid, when);
+        if (uid != A.myid && A.nick[0] && strcasestr(text, A.nick))
+            speak("%s says %s", nick, text);            /* someone mentioned you */
         if (uid != A.myid && !(is_focused() && A.tab == TAB_CHAT))
             A.unread_chat++;
         free(nick);
@@ -2591,6 +3491,7 @@ static void on_frame(const Msg *m, void *ud)
         msg_get_u64(m, F_TIME, &when);
         PM *p = pm_open(uid, nick, 0);
         chat_line(p->text, nick, text, 0, 0, when);
+        speak("Message from %s. %s", nick, text);
         if (focus_window() != WMWidgetXID(p->win)) {
             if (!A.unread_pm)
                 chat_note("Private message from %s. Double-click their name to open it.", nick);
@@ -2618,6 +3519,7 @@ static void on_frame(const Msg *m, void *ud)
                 A.u = realloc(A.u, sizeof(User) * (A.nu + 1));
                 A.u[A.nu++] = u;
                 chat_note("%s joined", u.nick);
+                speak("%s joined", u.nick);
             }
             fill_users();
             for (Room *r = A.rooms; r; r = r->next)
@@ -2635,6 +3537,23 @@ static void on_frame(const Msg *m, void *ud)
             }
         fill_users();
         break;
+    case E_MAIL: {
+        char *from = msg_dup_str(m, F_AUTHOR), *text = msg_dup_str(m, F_TEXT);
+        uint64_t when = 0;
+        msg_get_u64(m, F_TIME, &when);
+        text_clean(from, 0);
+        mail_show(from, text, when);
+        chat_note("%s left you a message.", from);
+        speak("%s left you a message. %s", from, text);
+        if (focus_window() != WMWidgetXID(A.mwin)) {
+            A.unread_pm++;
+            set_urgent(A.mwin, 1);
+        }
+        free(from);
+        free(text);
+        update_status();
+        break;
+    }
     case E_ROOM_JOIN:
     case E_ROOM_LEAVE: {
         uint32_t rid = 0;
@@ -2658,6 +3577,42 @@ static void on_frame(const Msg *m, void *ud)
         snprintf(note, sizeof note, "%s %s the room", u ? u->nick : "Someone", m->type == E_ROOM_JOIN ? "joined" : "left");
         text_note(r->text, note);
         room_fill(r);
+        break;
+    }
+    case E_VOICE: {
+        uint32_t rid = 0;
+        msg_get_u32(m, F_ROOM_ID, &rid);
+        Room *r = find_room(rid);
+        User *u = find_user(uid);
+        d = msg_get(m, F_AUDIO, &l);
+        if (!r || !d || !l)
+            break;
+        voice_play(uid, d, (int)l);
+        if (u) {
+            int started = now_s() - u->spoke > 0.6;
+            u->spoke = A.last_voice = now_s();
+            if (started) {                          /* show that they started talking */
+                WMRedisplayWidget(r->list);
+                WMRedisplayWidget(A.users);
+            }
+        }
+        break;
+    }
+    case E_ROOM_TOPIC: {
+        uint32_t rid = 0;
+        char *topic = msg_dup_str(m, F_TEXT), *who = msg_dup_str(m, F_NICK), note[300];
+        msg_get_u32(m, F_ROOM_ID, &rid);
+        Room *r = find_room(rid);
+        text_clean(topic, 0);
+        text_clean(who, 0);
+        if (r) {
+            snprintf(r->topic, sizeof r->topic, "%s", topic);
+            room_title(r);
+            snprintf(note, sizeof note, *topic ? "%s set the topic: %s" : "%s cleared the topic", who, topic);
+            text_note(r->text, note);
+        }
+        free(topic);
+        free(who);
         break;
     }
     case E_ROOM_CHANGE:
@@ -2728,7 +3683,7 @@ static void disconnect(const char *why)
     A.in = NULL;
     conn_close(A.conn);
     A.conn = NULL;
-    for (int i = 0; i < 64; i++)
+    for (int i = 0; i < PENDING_MAX; i++)
         if (A.pend[i].txn) {
             free(A.pend[i].a);
             free(A.pend[i].b);
@@ -2741,10 +3696,16 @@ static void disconnect(const char *why)
             p->uid = 0;
             text_note(p->text, "Disconnected. This conversation has ended.");
         }
+    voice_talk(0);
+    A.talk_room = 0;
     while (A.rooms)
         room_destroy(A.rooms);
     rooms_close(NULL, NULL);
     accounts_close(NULL, NULL);
+    members_close(NULL, NULL);
+    bans_close(NULL, NULL);
+    log_close(NULL, NULL);
+    passwd_close(NULL, NULL);
     A.nwalks = A.walking = 0;
     for (int i = 0; i < A.nx; i++)
         if (A.x[i]->state == XF_WAIT) {
@@ -2875,6 +3836,9 @@ static int do_connect(const char *host, int port, const char *login, const char 
     WMSetButtonEnabled(A.bdel, (A.perms & P_DELETE) != 0);
     begin(T_USER_LIST);
     submit(K_USERS, NULL, NULL, 0);
+    begin(T_CHAT_HISTORY);
+    msg_u32(&rq, F_ROOM_ID, 0);
+    submit(K_HISTORY, NULL, NULL, 0);
     reload_files("");
     reload_news();
     update_status();
@@ -2979,6 +3943,7 @@ static void connect_close(WMWidget *w, void *d)
 {
     (void)w; (void)d;
     if (A.cwin) {
+        WMRemoveNotificationObserver(&A.fpass);
         WMDestroyWidget(A.cwin);
         A.cwin = NULL;
     }
@@ -3012,6 +3977,21 @@ static void bm_double(WMWidget *w, void *d)
     else
         WMSetFocusToWidget(A.fpass);
     wfree(login);
+}
+
+static void connect_timer(void *data)
+{
+    (void)data;
+    if (A.cwin)
+        connect_go(NULL, NULL);
+}
+
+/* Return in the password box connects. */
+static void pass_return(void *self, WMNotification *n)
+{
+    (void)self;
+    if ((long)WMGetNotificationClientData(n) == WMReturnTextMovement)
+        WMAddTimerHandler(1, connect_timer, NULL);
 }
 
 static WMTextField *row(WMWindow *win, const char *label, int y, const char *value)
@@ -3072,6 +4052,7 @@ static void show_connect(WMWidget *w, void *d)
     A.flogin = row(A.cwin, "Login:", 118, "");
     A.fpass = row(A.cwin, "Password:", 148, "");
     WMSetTextFieldSecure(A.fpass, True);
+    WMAddNotificationObserver(pass_return, &A.fpass, WMTextDidEndEditingNotification, A.fpass);
     A.fnick = row(A.cwin, "Nickname:", 178, nick ? nick : (getenv("USER") ? getenv("USER") : ""));
     l = WMCreateLabel(A.cwin);
     WMSetLabelText(l, "Leave Login empty to join as a guest.");
@@ -3080,15 +4061,10 @@ static void show_connect(WMWidget *w, void *d)
     WMMoveWidget(l, 260, 204);
     WMResizeWidget(l, 214, 16);
 
-    b = button(A.cwin, "Connect", connect_go);
-    WMMoveWidget(b, 384, 224);
-    WMResizeWidget(b, 86, 26);
-    b = button(A.cwin, "Cancel", connect_close);
-    WMMoveWidget(b, 290, 224);
-    WMResizeWidget(b, 86, 26);
-    b = button(A.cwin, "Find...", show_tracker);
-    WMMoveWidget(b, 196, 224);
-    WMResizeWidget(b, 86, 26);
+    place(button(A.cwin, "Connect", connect_go), 402, 224, 68, 26);
+    place(button(A.cwin, "Cancel", connect_close), 328, 224, 68, 26);
+    place(button(A.cwin, "Register", register_go), 254, 224, 68, 26);
+    place(button(A.cwin, "Find...", show_tracker), 180, 224, 68, 26);
 
     bm_fill();
     WMRealizeWidget(A.cwin);
@@ -3135,7 +4111,7 @@ static void broadcast(void)
 }
 
 enum { M_ABOUT = 1, M_CONNECT, M_DISCONNECT, M_NICK, M_BROADCAST, M_FOLDER, M_HIDE, M_QUIT,
-       M_FIND, M_ROOMS, M_ACCOUNTS, M_TAB = 100 };
+       M_FIND, M_ROOMS, M_ACCOUNTS, M_MEMBERS, M_PASSWD, M_BANS, M_LOG, M_SPEECH, M_TAB = 100 };
 
 static void menu_action(void *data, int code, Time t)
 {
@@ -3149,6 +4125,11 @@ static void menu_action(void *data, int code, Time t)
     case M_FIND: show_tracker(NULL, NULL); break;
     case M_ROOMS: show_rooms(NULL, NULL); break;
     case M_ACCOUNTS: show_accounts(NULL, NULL); break;
+    case M_MEMBERS: show_members(NULL, NULL); break;
+    case M_PASSWD: show_passwd(NULL, NULL); break;
+    case M_BANS: show_bans(NULL, NULL); break;
+    case M_LOG: show_log(NULL, NULL); break;
+    case M_SPEECH: show_speech(NULL, NULL); break;
     case M_BROADCAST: broadcast(); break;
     case M_FOLDER: files_folder(NULL, NULL); break;
     case M_HIDE: WMHideApplication(A.wmapp); break;
@@ -3180,15 +4161,22 @@ static void make_menu(void)
     WMMenuAddItem(server, "Find Servers...", menu_action, (void *)M_FIND, NULL, NULL);
     WMMenuAddItem(server, "Disconnect", menu_action, (void *)M_DISCONNECT, NULL, NULL);
     WMMenuAddItem(server, "Rooms...", menu_action, (void *)M_ROOMS, NULL, NULL);
-    WMMenuAddItem(server, "Announcement...", menu_action, (void *)M_BROADCAST, NULL, NULL);
-    WMMenuAddItem(server, "Accounts...", menu_action, (void *)M_ACCOUNTS, NULL, NULL);
+    WMMenuAddItem(server, "Members...", menu_action, (void *)M_MEMBERS, NULL, NULL);
+    WMMenuAddItem(server, "Change Password...", menu_action, (void *)M_PASSWD, NULL, NULL);
+    WMMenu *admin = WMMenuCreate(A.wmapp, "Administer");
+    WMMenuAddItem(admin, "Accounts...", menu_action, (void *)M_ACCOUNTS, NULL, NULL);
+    WMMenuAddItem(admin, "Bans...", menu_action, (void *)M_BANS, NULL, NULL);
+    WMMenuAddItem(admin, "Server Log...", menu_action, (void *)M_LOG, NULL, NULL);
+    WMMenuAddItem(admin, "Announcement...", menu_action, (void *)M_BROADCAST, NULL, NULL);
     WMMenuAddSubmenu(menu, "Server", server);
+    WMMenuAddSubmenu(menu, "Administer", admin);
     WMMenuAddItem(view, "Chat", menu_action, (void *)(long)(M_TAB + TAB_CHAT), NULL, NULL);
     WMMenuAddItem(view, "Files", menu_action, (void *)(long)(M_TAB + TAB_FILES), NULL, NULL);
     WMMenuAddItem(view, "News", menu_action, (void *)(long)(M_TAB + TAB_NEWS), NULL, NULL);
     WMMenuAddItem(view, "Transfers", menu_action, (void *)(long)(M_TAB + TAB_XFERS), NULL, NULL);
     WMMenuAddSubmenu(menu, "View", view);
     WMMenuAddItem(menu, "Profile...", menu_action, (void *)M_NICK, NULL, NULL);
+    WMMenuAddItem(menu, "Speech...", menu_action, (void *)M_SPEECH, NULL, NULL);
     WMMenuAddItem(menu, "Download Folder...", menu_action, (void *)M_FOLDER, NULL, NULL);
     WMMenuAddItem(menu, "Hide", menu_action, (void *)M_HIDE, NULL, "h");
     WMMenuAddItem(menu, "Quit", menu_action, (void *)M_QUIT, NULL, "q");
@@ -3235,7 +4223,8 @@ static void layout(void *self, WMNotification *n)
     place(A.bul, m + 96, ch - m - bh, 90, bh);
     place(A.bmk, m + 192, ch - m - bh, 100, bh);
     place(A.bdel, m + 298, ch - m - bh, 70, bh);
-    place(A.bfolder, cw - m - 140, ch - m - bh, 140, bh);
+    place(A.bsearch, cw - m - 152, ch - m - bh, 84, bh);
+    place(A.binfo, cw - m - 62, ch - m - bh, 62, bh);
 
     int lh = (ch - 3 * m - bh - 6) * 2 / 5;
     place(A.posts, m, m, cw - 2 * m, lh);
@@ -3330,7 +4319,8 @@ static void build(void)
     A.bmk = button(p, "New Folder...", files_mkdir);
     A.bdel = button(p, "Delete", files_delete);
     WMSetButtonEnabled(A.bdel, False);
-    A.bfolder = button(p, "Download Folder...", files_folder);
+    A.bsearch = button(p, "Search...", files_search);
+    A.binfo = button(p, "Info...", files_info);
 
     p = A.page[TAB_NEWS];
     A.posts = make_list(p, draw_post, 22);
@@ -3381,6 +4371,11 @@ static void tick(void *data)
         A.last_ping = time(NULL);
         begin(T_PING);
         submit(K_NONE, NULL, NULL, 0);
+    }
+    if (A.last_voice && now_s() - A.last_voice < 2.0) {
+        WMRedisplayWidget(A.users);                 /* so the talking marks fade when people stop */
+        for (Room *r = A.rooms; r; r = r->next)
+            WMRedisplayWidget(r->list);
     }
     mark_read();
     reap();
@@ -3525,8 +4520,13 @@ int main(int argc, char **argv)
     else
         snprintf(A.status_path, sizeof A.status_path, "/tmp/kodiak-%d.status", (int)getuid());
 
-    if (pipe(A.xpipe) || pipe(A.sigpipe))
+    if (pipe(A.xpipe) || pipe(A.sigpipe) || pipe(A.vpipe))
         return 1;
+    fcntl(A.vpipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(A.vpipe[1], F_SETFL, O_NONBLOCK);
+    fcntl(A.vpipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(A.vpipe[1], F_SETFD, FD_CLOEXEC);
+    voice_init(A.vpipe[1]);
     for (int i = 0; i < 2; i++) {
         fcntl(A.xpipe[i], F_SETFL, O_NONBLOCK);
         fcntl(A.sigpipe[i], F_SETFL, O_NONBLOCK);
@@ -3549,6 +4549,7 @@ int main(int argc, char **argv)
     update_status();
     WMAddInputHandler(A.xpipe[0], WIReadMask, xfer_event, NULL);
     WMAddInputHandler(A.sigpipe[0], WIReadMask, raise_event, NULL);
+    WMAddInputHandler(A.vpipe[0], WIReadMask, voice_ready, NULL);
     WMAddPersistentTimerHandler(500, tick, NULL);
 
     if (!nick)

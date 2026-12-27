@@ -1,0 +1,25 @@
+[Unit]
+Description=Kodiak server (chat, files and news)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=kodiak
+Group=kodiak
+ExecStart=/usr/bin/kodiakd --data /var/lib/kodiakd run
+Restart=on-failure
+RestartSec=5
+
+# The server only ever needs its own data folder.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/kodiakd
+
+[Install]
+WantedBy=multi-user.target

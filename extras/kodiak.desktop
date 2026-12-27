@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Kodiak
+Comment=Chat, files and news with your friends, on your own server
+Exec=kodiak
+Icon=network-workgroup
+Categories=Network;Chat;FileTransfer;

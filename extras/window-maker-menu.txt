@@ -5,6 +5,7 @@ Plain-text menu (~/GNUstep/Defaults/WMRootMenu in old style, or ~/GNUstep/Librar
 
     "Kodiak" EXEC kodiak
     "Kodiak status dockapp" EXEC wmkodiak
+    "Kodiak in a terminal" EXEC xterm -e kodiak-cli my.server.example
 
 Property-list menu (~/GNUstep/Defaults/WMRootMenu), add inside a submenu:
 

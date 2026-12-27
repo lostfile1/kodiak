@@ -39,23 +39,37 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 | 0x03 | USER_LIST | | USER (repeated) |
 | 0x04 | SET_AVATAR | AVATAR (empty to remove) | |
 | 0x05 | AVATAR_GET | USER_ID | USER_ID, AVATAR |
+| 0x06 | REGISTER | LOGIN, PASSWORD | TEXT (first frame on a connection, instead of LOGIN) |
+| 0x07 | PASSWD | PASSWORD (current), NEW_PASSWORD | |
 | 0x10 | CHAT_SEND | TEXT, EMOTE, ROOM_ID (absent or 0 = main chat) | |
 | 0x11 | PM_SEND | USER_ID, TEXT | |
 | 0x12 | ROOM_LIST | | ROOM (repeated) |
-| 0x13 | ROOM_CREATE | NAME | ROOM_ID |
-| 0x14 | ROOM_JOIN | ROOM_ID | ROOM_ID, NAME, USER_ID (repeated: the members) |
+| 0x13 | ROOM_CREATE | NAME, PASSWORD (optional: makes it private) | ROOM_ID |
+| 0x14 | ROOM_JOIN | ROOM_ID, PASSWORD (private rooms) | ROOM_ID, NAME, TEXT (topic), USER_ID (repeated: the members) |
 | 0x15 | ROOM_LEAVE | ROOM_ID | |
-| 0x20 | FILE_LIST | PATH | ENTRY (repeated) |
+| 0x16 | VOICE | ROOM_ID, AUDIO | none: voice frames are never answered |
+| 0x17 | CHAT_HISTORY | ROOM_ID (0 = main chat) | ROOM_ID, LINE (repeated) |
+| 0x18 | MAIL_SEND | LOGIN, TEXT | |
+| 0x19 | MEMBER_LIST | | ACCOUNT (repeated; the number is 1 when online) |
+| 0x1A | ROOM_TOPIC | ROOM_ID, TEXT | |
+| 0x20 | FILE_LIST | PATH | ENTRY (repeated), TEXT (a note such as "Drop box", when the folder has a rule) |
 | 0x21 | FILE_DOWNLOAD | PATH, OFFSET | TOKEN, SIZE, OFFSET |
 | 0x22 | FILE_UPLOAD | PATH, SIZE | TOKEN, OFFSET |
 | 0x23 | FILE_MKDIR | PATH | |
 | 0x24 | FILE_DELETE | PATH | |
+| 0x25 | FILE_SEARCH | TEXT | ENTRY (repeated; names are whole paths) |
+| 0x26 | FILE_COMMENT | PATH, TEXT (empty removes it) | |
+| 0x27 | FILE_INFO | PATH | TEXT (description), SIZE, TIME |
 | 0x30 | NEWS_LIST | | POST (repeated) |
 | 0x31 | NEWS_GET | NEWS_ID | NEWS_ID, AUTHOR, SUBJECT, TIME, BODY |
 | 0x32 | NEWS_POST | PARENT_ID, SUBJECT, BODY | NEWS_ID |
 | 0x33 | NEWS_DELETE | NEWS_ID | |
 | 0x40 | KICK | USER_ID | |
 | 0x41 | BROADCAST | TEXT | |
+| 0x42 | BAN | USER_ID, TEXT (reason) | |
+| 0x43 | BAN_LIST | | BAN (repeated) |
+| 0x44 | UNBAN | TIME (the ban's timestamp) | |
+| 0x45 | LOG_GET | | LINE (repeated, oldest first) |
 | 0x50 | XFER | TOKEN | (transfer connections only) |
 | 0x60 | TRK_REGISTER | NAME, TEXT, PORT, COUNT, HOST, PASSWORD | (trackers only) |
 | 0x61 | TRK_LIST | | SERVER (repeated) (trackers only) |
@@ -84,6 +98,9 @@ joins as a guest if the server allows it.
 | 0x10B | ROOM_LEAVE | ROOM_ID, USER_ID (sent to the room's members) |
 | 0x10C | ROOM_CHANGE | ROOM (sent to everyone: created, or member count changed) |
 | 0x10D | ROOM_CLOSED | ROOM_ID (sent to everyone: the last member left) |
+| 0x10E | VOICE | ROOM_ID, USER_ID, AUDIO (sent to the room's other members) |
+| 0x10F | MAIL | AUTHOR, TEXT, TIME (a message left for you) |
+| 0x110 | ROOM_TOPIC | ROOM_ID, TEXT, NICK (sent to the room's members) |
 
 ## Fields
 
@@ -115,14 +132,18 @@ joins as a guest if the server allows it.
 | 24 | TIME | u64 Unix seconds |
 | 25 | AUTHOR | UTF-8 |
 | 26 | ROOM_ID | u32 |
-| 27 | ROOM | u32 id, u32 member count, name |
+| 27 | ROOM | u32 id, u32 member count (top bit set: needs a password), name |
 | 28 | NAME | UTF-8 |
 | 29 | PORT | u16 |
 | 30 | COUNT | u32 |
 | 31 | HOST | ASCII host name or address |
 | 32 | SERVER | u16 port, u32 users, u16 host length, host, u16 name length, name, description |
-| 33 | ACCOUNT | u32 perms, login |
+| 33 | ACCOUNT | u32 perms (top bit set: awaiting approval), login |
 | 34 | AVATAR | exactly 4096 bytes: 32 x 32 pixels, RGBA, row by row |
+| 35 | NEW_PASSWORD | UTF-8 |
+| 36 | AUDIO | one Opus frame: 16 kHz, mono, 20 ms |
+| 37 | LINE | u64 time, u8 emote, u16 nick length, nick, text |
+| 38 | BAN | u64 time, then five lines of text: address, account, nickname, reason, who banned |
 
 Error codes: 1 bad request, 2 authentication, 3 denied, 4 not found,
 5 already exists, 6 full, 7 internal.
@@ -141,6 +162,23 @@ Error codes: 1 bad request, 2 authentication, 3 denied, 4 not found,
 
 Defaults: guest = 69 (chat, download, read news); user = 2271; admin = 8191.
 Joining a room needs only the chat permission.
+
+## Voice
+
+A client that is a member of a room sends VOICE frames, each carrying one
+20 ms Opus frame (16 kHz mono). The server answers nothing and relays each
+frame as a VOICE event to the room's other members. Voice is best-effort:
+the server drops frames from a sender who exceeds 80 a second and frames
+for a listener whose queue is filling up, rather than delaying anything
+else.
+
+## Accounts made by their owners
+
+When the server's `registration` setting allows it, a client may open a
+connection and send REGISTER instead of LOGIN. With "open" the account can
+log in at once; with "approval" it is marked as waiting, shows up that way
+in ACCT_LIST, and becomes usable when an administrator saves it with
+ACCT_SET. An address may create three accounts an hour.
 
 ## Profile pictures
 

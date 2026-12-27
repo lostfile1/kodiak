@@ -18,8 +18,13 @@ dockapp:
 test: server
 	./tests/run.sh
 
+# Debian packages (kodiak and kodiakd) in packaging/out/
+deb: all
+	./packaging/build-deb.sh
+
 install: all
 	install -Dm755 server/target/release/kodiakd $(DESTDIR)$(PREFIX)/bin/kodiakd
+	install -Dm644 extras/kodiak.desktop $(DESTDIR)$(PREFIX)/share/applications/kodiak.desktop
 	$(MAKE) -C client install PREFIX=$(PREFIX) DESTDIR=$(DESTDIR)
 	$(MAKE) -C dockapp install PREFIX=$(PREFIX) DESTDIR=$(DESTDIR)
 
@@ -28,5 +33,6 @@ clean:
 	$(MAKE) -C client clean
 	$(MAKE) -C dockapp clean
 	rm -f tests/ktest tests/kfuzz
+	rm -rf packaging/out
 
-.PHONY: all server client dockapp test install clean
+.PHONY: all server client dockapp test deb install clean

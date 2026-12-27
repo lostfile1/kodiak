@@ -1,9 +1,10 @@
 # Kodiak
 
 A modern take on Haxial KDX for Window Maker: one small server your friends
-connect to for **chat and chat rooms, private messages, file sharing and a
-threaded news board**, with a client written in WINGs (Window Maker's own
-toolkit), a dockapp, and a tracker for finding servers.
+connect to for **chat rooms with voice, private messages, file sharing and a
+threaded news board**. The client is written in WINGs (Window Maker's own
+toolkit); there is also a dockapp, a terminal client, and a tracker for
+finding servers.
 
 "Kodiak" is a working name. It is a new program with a new protocol; it does
 not talk to original KDX servers or clients.
@@ -12,49 +13,90 @@ not talk to original KDX servers or clients.
 
 | Part | Folder | Written in |
 |---|---|---|
-| `kodiakd`, the server | `server/` | Rust (tokio, rustls) |
-| `kodiak`, the client | `client/` | C, WINGs, libWMaker, OpenSSL |
+| `kodiakd`, the server and tracker | `server/` | Rust (tokio, rustls) |
+| `kodiak`, the Window Maker client | `client/` | C, WINGs, libWMaker, OpenSSL, Opus, ALSA |
+| `kodiak-cli`, the terminal client | `client/cli.c` | C, OpenSSL |
 | `wmkodiak`, the dockapp | `dockapp/` | C, plain Xlib |
 | Protocol specification | `doc/PROTOCOL.md` | |
-| End-to-end test | `tests/ktest.c` | C |
+| Tests | `tests/` | C, shell |
 
 ## Build
 
 Debian or Ubuntu:
 
     sudo apt install build-essential pkg-config libwings-dev libwmaker-dev \
-                     libx11-dev libxext-dev libssl-dev
+                     libx11-dev libxext-dev libssl-dev libopus-dev libasound2-dev
     # plus Rust (https://rustup.rs) for the server
 
-    make            # builds all three
+    make            # client, terminal client, dockapp, then the server
     sudo make install
 
 Each part also builds alone (`make server`, `make client`, `make dockapp`), so
-a machine that only runs the server needs nothing from X.
+a machine that only runs the server needs nothing from X. Without
+`libopus-dev` and `libasound2-dev` the client still builds, just without
+voice.
+
+`make deb` builds two Debian packages in `packaging/out/`: `kodiak` (both
+clients and the dockapp) and `kodiakd` (the server with a systemd unit).
 
 ## Run a server
 
     kodiakd user add yourname --admin     # asks for a password
     kodiakd                               # listens on port 10700
 
-The first run creates `~/.kodiakd/` (or `--data DIR`, or `$KODIAK_DATA`):
+The first run creates `~/.kodiakd/` (or `--data DIR`, or `$KODIAK_DATA`) with
+`config.toml`, the shared `files/` folder, the accounts, the news board and
+the server's certificate. It prints a certificate fingerprint; give that to
+your friends so they can check it the first time they connect
+(`kodiakd fingerprint` prints it again).
 
-    config.toml     name, welcome message, port, guest access, limits
-    files/          the shared folder
-    accounts.json   accounts (passwords stored as Argon2 hashes)
-    news.json       the news board
-    cert.der        the server's identity
+From the Debian package the server runs as a service instead:
 
-It prints a certificate fingerprint. Give that to your friends so they can
-check it the first time they connect (`kodiakd fingerprint` prints it again).
+    sudo -u kodiak kodiakd --data /var/lib/kodiakd user add yourname --admin
+    sudo systemctl enable --now kodiakd
 
-Accounts: once you have one administrator, manage the rest from the client
-(Server menu, Accounts...): add and delete accounts, set passwords, and tick
-what each account may do. The command line still works while the server is
-stopped: `kodiakd user list | add NAME [--admin] [--perms N] | passwd NAME |
-perms NAME N | del NAME`. Guests (no login) can chat, join rooms, download and
-read news; turn them off with `allow_guest = false`. `allow_pictures = false`
-stops everyone from showing their own profile picture.
+### Settings (`config.toml`)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `name`, `motd`, `description` | | what people see |
+| `port`, `bind` | 10700, all addresses | where to listen |
+| `allow_guest` | true | let people in without an account |
+| `registration` | `"closed"` | `"open"`: anyone may create an account; `"approval"`: new accounts wait for an administrator |
+| `allow_pictures`, `allow_voice` | true | profile pictures, voice in rooms |
+| `history_lines` | 100 | main-chat lines shown to people who join later |
+| `max_upload_bytes` | 8 GB | largest single upload |
+| `upload_quota_mb` | 0 (none) | megabytes each account may upload in total |
+| `trackers`, `public_host`, `tracker_password` | | see Trackers |
+
+Special folders go at the end of the file:
+
+    [[folders]]
+    path = "Uploads"
+    mode = "dropbox"      # people can upload here but not see or fetch what is inside
+
+    [[folders]]
+    path = "Library"
+    mode = "readonly"     # nobody but administrators can add or change anything
+
+"Administrator" for files means an account that may delete files.
+
+### Accounts, bans and the log
+
+Once you have one administrator, the rest is done from the client's
+**Administer** menu:
+
+* **Accounts**: add and delete accounts, set passwords, tick what each one
+  may do, and approve accounts that registered themselves.
+* **Bans**: select someone in the user list and press Kick; the panel offers
+  Disconnect or Ban. A ban covers their address and their account.
+  Administrators are never caught by an address ban, so you cannot lock
+  yourself out. The Bans window lifts them.
+* **Server Log**: who joined and left, uploads, downloads, deletions, bans
+  and account changes. It is also written to `server.log`.
+
+The command line still works while the server is stopped: `kodiakd user list
+| add NAME [--admin] [--perms N] | passwd NAME | perms NAME N | del NAME`.
 
 ## Trackers
 
@@ -80,28 +122,47 @@ entry as `"host:port#FINGERPRINT"`.
     kodiak my.server.example    # joins as a guest straight away
     kodiak -l yourname my.server.example
 
-* **Chat**: type and press Return. `/me waves` sends an action. Double-click
-  a name to send a private message.
-* **Rooms**: "Rooms..." lists the rooms on the server. Join one or make your
-  own; each room opens in its own window, and closing it leaves the room. A
-  room disappears when the last person leaves.
+* **Connect window**: bookmarks, "Find..." to ask a tracker which servers
+  are up, and "Register" to create your own account where the server allows
+  it.
+* **Chat**: type and press Return. `/me waves` sends an action. Recent
+  history is shown when you join. Double-click a name to send a private
+  message.
+* **Rooms**: "Rooms..." lists the rooms. Join one or make your own, open or
+  with a password; each room opens in its own window and closing it leaves.
+  `/topic text` sets the room's topic.
+* **Voice**: tick **Talk** in a room to speak; a small mark shows who is
+  talking. Nothing is sent while you are quiet. Sound uses ALSA's default
+  device (which PipeWire and PulseAudio provide); set `KODIAK_AUDIO_IN` and
+  `KODIAK_AUDIO_OUT` to choose others.
+* **Members** (Server menu): everyone with an account. Leave a message for
+  someone who is away; they get it when they next log in.
 * **Profile** (in the menu): your nickname, and either one of eleven little
-  icons or your own picture (PNG, JPEG, GIF, WebP and more). The picture is
-  cropped square and shrunk to 32 by 32 before it is sent; lists show it
-  next to your name.
-* **Find Servers** ("Find..." in the connect window): ask a tracker which
-  servers are up and pick one.
+  icons or your own picture (PNG, JPEG, GIF, WebP and more), shrunk to 32 by
+  32 before it is sent.
+* **Speech** (in the menu): have private messages, mentions of your name and
+  arrivals read aloud by [Zack](https://github.com/lostfile1/zack), or by
+  any command that speaks its last argument.
 * **Files**: double-click folders to enter, files to download. Select a
-  folder and press Download to fetch it with everything inside. Downloads
-  go to `~/Downloads` (change with "Download Folder..."), two at a time.
-  Interrupted transfers resume when you start them again.
-* **Accounts** (Server menu, administrators only): manage who can log in.
+  folder and press Download to fetch everything inside. "Upload..." takes a
+  file or a whole folder. "Search..." finds files by name anywhere on the
+  server; "Info..." shows size, date and a description you can edit.
+  Transfers run two at a time and resume when restarted.
 * **News**: threaded posts with replies.
-* **Transfers**: progress, speed, cancel.
+* **Change Password** (Server menu).
 
 Bookmarks, your nickname, the download folder and known server fingerprints
 are kept the Window Maker way, in `~/GNUstep/Defaults/Kodiak`. Passwords are
 never saved.
+
+### In a terminal
+
+    kodiak-cli my.server.example
+    kodiak-cli -l yourname my.server.example
+
+The same server from an SSH session: chat, rooms, private messages, files,
+news and left messages. `/help` lists the commands. It has no voice and no
+pictures.
 
 ## Window Maker integration
 
@@ -109,7 +170,7 @@ never saved.
 * An **application icon** you can dock, redrawn live: grey lamp offline,
   green online, amber while transferring, and a red badge with the number of
   unread chat lines and private messages.
-* A real **Window Maker application menu** (Info, Server, View, Hide, Quit).
+* A real **Window Maker application menu**.
 * Incoming private messages open as **miniwindows** with the urgency hint
   set, so they never take the keyboard away from what you are typing.
 * **wmkodiak**, a 64x64 dockapp for the dock or clip: online lamp, users,
@@ -124,10 +185,11 @@ See `extras/window-maker-menu.txt` for root menu entries and docking tips.
 
 ## Security
 
-* Everything runs over TLS 1.3. Servers are self-signed; the client remembers
-  each server's fingerprint and warns loudly if it ever changes.
+* Everything, voice included, runs over TLS 1.3. Servers are self-signed;
+  the clients remember each server's fingerprint and warn loudly if it ever
+  changes.
 * File paths from clients are confined to the shared folder: no `..`, no
-  hidden names, no symlink escapes. The client applies the same suspicion to
+  hidden names, no symlink escapes. The clients apply the same suspicion to
   names sent by a server.
 * Uploaded and downloaded files never get an execute bit, and neither side
   ever opens, previews or runs a transferred file.
@@ -136,34 +198,33 @@ See `extras/window-maker-menu.txt` for root menu entries and docking tips.
   out for a few minutes; a correct login clears the count.
 * Nicknames are unique: nobody can appear under a name someone else is
   using, or under an account name that is not theirs.
-* Text from the network is checked before it is drawn, and names from the
-  network are never trusted as paths.
-* Partial uploads nobody resumes are removed after a week.
+* Text from the network is checked before it is drawn, printed or spoken.
+* Passwords are stored as Argon2 hashes.
+* The systemd unit runs the server as its own user with access to nothing
+  but its data folder.
 
 It has not had an outside security review. Treat it as something for you and
 people you know, not as a hardened public service.
 
 ## Test
 
-With a server running locally and an `admin` account:
+    make test
 
-    KTEST_PASSWORD=... make test
-
-runs 62 checks (run it with nobody else connected) covering
-login, chat, rooms, private messages, permissions, upload, resumed download,
-path escapes, forged tickets, news, account management and kicking. Give a
-tracker port as a third argument to `tests/ktest` to check the tracker too.
-
-`make fuzz` throws tens of thousands of random and malformed requests at a
-server and checks that it is still answering afterwards. Point it at a
-scratch server only: it logs in as `admin` and may create or delete things.
+starts a scratch server and tracker on spare ports, runs about a hundred
+end-to-end checks against them (logins, permissions, rooms, voice relay,
+transfers with resume, path escapes, folder rules, bans, registration, left
+messages, the tracker), then throws thousands of random and malformed
+requests at the server and checks that it is still answering.
 
 ## Not there yet
 
-* Profile pictures are small (32 by 32) and are not kept by the server
-  between sessions; your client sends yours each time you log in.
-* Rooms are open to everyone on the server (no private or password rooms).
+* Voice was tested with synthetic audio through ALSA test devices, not yet
+  with real microphones and speakers on a busy server.
+* Voice travels over the same connection as everything else, which is
+  simple and private but adds delay on a poor link.
+* Profile pictures are small and are not kept by the server between
+  sessions; your client sends yours each time you log in.
 * Permission changes reach a logged-in user the next time they connect.
-* Users cannot change their own password; an administrator sets it.
 * A tracker lists whatever servers announce themselves; it does not check
   that they are reachable.
+* The client's source is one large file; it wants splitting up.

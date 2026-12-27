@@ -1,0 +1,885 @@
+/*
+ * kodiak-cli: a terminal client for Kodiak servers.
+ *
+ * For SSH sessions and machines without X. It speaks the same protocol as
+ * the Window Maker client through the same network code (knet.c): chat,
+ * rooms, private messages, files, news and messages for people who are
+ * away. Type /help once connected.
+ *
+ *   kodiak-cli [-l LOGIN] [-n NICK] host[:port]
+ */
+#define _GNU_SOURCE
+#include "knet.h"
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+typedef struct { uint32_t id, perms; char nick[100]; } User;
+
+static Conn *conn;
+static char host[256];
+static int port = K_DEFAULT_PORT;
+static uint32_t txn = 1, my_id, perms, room;       /* room 0 is the main chat */
+static char room_name[64] = "main chat", cwd[1024];
+static User *users;
+static int nusers;
+static int xpipe[2];
+
+/* the reply call() is waiting for */
+static uint32_t want_txn;
+static uint8_t *reply_copy;
+static Msg reply;
+static int got_reply;
+
+static void out(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    fflush(stdout);
+}
+
+static void stamp(uint64_t when)
+{
+    char ts[16];
+    time_t t = when ? (time_t)when : time(NULL);
+    strftime(ts, sizeof ts, "%H:%M", localtime(&t));
+    out("[%s] ", ts);
+}
+
+static User *find_user(uint32_t id)
+{
+    for (int i = 0; i < nusers; i++)
+        if (users[i].id == id)
+            return &users[i];
+    return NULL;
+}
+
+static const char *nick_of(uint32_t id)
+{
+    User *u = find_user(id);
+    return u ? u->nick : "someone";
+}
+
+static void put_user(const uint8_t *d, size_t l)
+{
+    if (l < 10)
+        return;
+    User u, *old;
+    memset(&u, 0, sizeof u);
+    u.id = rd32(d);
+    u.perms = rd32(d + 6);
+    memcpy(u.nick, d + 10, l - 10 < sizeof u.nick - 1 ? l - 10 : sizeof u.nick - 1);
+    text_clean(u.nick, 0);
+    if ((old = find_user(u.id)))
+        *old = u;
+    else {
+        users = realloc(users, sizeof(User) * (size_t)(nusers + 1));
+        users[nusers++] = u;
+    }
+}
+
+/* Text from the network, made safe for a terminal (text_clean also turns
+ * escape characters into '?'). */
+static char *str(const Msg *m, uint16_t id, int multiline)
+{
+    char *s = msg_dup_str(m, id);
+    text_clean(s, multiline);
+    return s;
+}
+
+static void on_event(const Msg *m)
+{
+    uint32_t uid = 0, rid = 0;
+    size_t l;
+    const uint8_t *d;
+    msg_get_u32(m, F_USER_ID, &uid);
+    msg_get_u32(m, F_ROOM_ID, &rid);
+    switch (m->type) {
+    case E_CHAT: {
+        char *nick = str(m, F_NICK, 0), *text = str(m, F_TEXT, 0);
+        uint64_t when = 0;
+        msg_get_u64(m, F_TIME, &when);
+        d = msg_get(m, F_EMOTE, &l);
+        stamp(when);
+        if (rid)
+            out("(room) ");
+        out(d && l == 1 && d[0] == 1 ? "* %s %s\n" : "<%s> %s\n", nick, text);
+        free(nick);
+        free(text);
+        break;
+    }
+    case E_PM: {
+        char *nick = str(m, F_NICK, 0), *text = str(m, F_TEXT, 1);
+        stamp(0);
+        out("*private* <%s> %s   (answer with /msg %s ...)\n", nick, text, nick);
+        free(nick);
+        free(text);
+        break;
+    }
+    case E_MAIL: {
+        char *from = str(m, F_AUTHOR, 0), *text = str(m, F_TEXT, 1);
+        stamp(0);
+        out("*left for you* by %s: %s\n", from, text);
+        free(from);
+        free(text);
+        break;
+    }
+    case E_USER_JOIN:
+    case E_USER_CHANGE:
+        if ((d = msg_get(m, F_USER, &l)) && l >= 10) {
+            int known = find_user(rd32(d)) != NULL;
+            char before[100];
+            snprintf(before, sizeof before, "%s", known ? nick_of(rd32(d)) : "");
+            put_user(d, l);
+            stamp(0);
+            if (!known)
+                out("-- %s joined\n", nick_of(rd32(d)));
+            else if (strcmp(before, nick_of(rd32(d))))
+                out("-- %s is now known as %s\n", before, nick_of(rd32(d)));
+            else
+                out("-- %s changed their profile\n", before);
+        }
+        break;
+    case E_USER_LEAVE:
+        stamp(0);
+        out("-- %s left\n", nick_of(uid));
+        for (int i = 0; i < nusers; i++)
+            if (users[i].id == uid) {
+                memmove(&users[i], &users[i + 1], sizeof(User) * (size_t)(nusers - i - 1));
+                nusers--;
+                break;
+            }
+        break;
+    case E_ROOM_JOIN:
+        stamp(0);
+        out("-- %s joined the room\n", nick_of(uid));
+        break;
+    case E_ROOM_LEAVE:
+        stamp(0);
+        out("-- %s left the room\n", nick_of(uid));
+        break;
+    case E_ROOM_TOPIC: {
+        char *t = str(m, F_TEXT, 0), *who = str(m, F_NICK, 0);
+        stamp(0);
+        out("-- %s set the room topic: %s\n", who, t);
+        free(t);
+        free(who);
+        break;
+    }
+    case E_NEWS_POSTED:
+        stamp(0);
+        out("-- there is a new post on the news board (/news)\n");
+        break;
+    case E_BROADCAST: {
+        char *t = str(m, F_TEXT, 1);
+        stamp(0);
+        out("*** SERVER ANNOUNCEMENT: %s\n", t);
+        free(t);
+        break;
+    }
+    case E_KICKED: {
+        char *t = str(m, F_TEXT, 0);
+        out("\n%s\n", *t ? t : "You were disconnected.");
+        free(t);
+        exit(0);
+    }
+    default:
+        break;      /* voice and room-list changes mean nothing in a terminal */
+    }
+}
+
+static void on_frame(const Msg *m, void *ud)
+{
+    (void)ud;
+    if (m->txn == 0) {
+        on_event(m);
+        return;
+    }
+    if (m->txn == want_txn && !got_reply) {
+        free(reply_copy);
+        reply_copy = malloc(m->len + 1);
+        memcpy(reply_copy, m->body, m->len);
+        reply = *m;
+        reply.body = reply_copy;
+        got_reply = 1;
+    }
+}
+
+static void lost(void)
+{
+    out("\nThe connection to the server was lost.\n");
+    exit(1);
+}
+
+/* Send the request in `b` and wait for its answer, showing whatever else
+ * arrives meanwhile. Returns 1 on success; prints the server's reason and
+ * returns 0 on refusal. */
+static int call(Buf *b, uint32_t id)
+{
+    msg_end(b);
+    want_txn = id;
+    got_reply = 0;
+    if (conn_send(conn, b))
+        lost();
+    for (int waited = 0; !got_reply && waited < 30000;) {
+        struct pollfd p = { conn_fd(conn), POLLIN, 0 };
+        if (poll(&p, 1, 200) == 0)
+            waited += 200;
+        if (conn_pump(conn, on_frame, NULL) < 0 && !got_reply)
+            lost();
+    }
+    if (!got_reply) {
+        out("The server did not answer.\n");
+        return 0;
+    }
+    if (reply.type == T_ERROR) {
+        char *t = str(&reply, F_TEXT, 0);
+        out("! %s\n", *t ? t : "The server refused.");
+        free(t);
+        return 0;
+    }
+    return 1;
+}
+
+static uint32_t next(Buf *b, uint16_t type)
+{
+    if (++txn == 0)
+        txn = 1;
+    msg_begin(b, type, txn);
+    return txn;
+}
+
+static void human(uint64_t n, char *o, size_t len)
+{
+    const char *u[] = { "B", "KB", "MB", "GB", "TB" };
+    double v = (double)n;
+    int i = 0;
+    while (v >= 1024 && i < 4) {
+        v /= 1024;
+        i++;
+    }
+    snprintf(o, len, i ? "%.1f %s" : "%.0f %s", v, u[i]);
+}
+
+/* ------------------------------------------------------------ trust on first use */
+
+static int trusted(const uint8_t *fp)
+{
+    char path[1100], dir[1024], line[400], key[300], text[96], answer[16];
+    const char *cfg = getenv("XDG_CONFIG_HOME");
+    if (cfg && *cfg)
+        snprintf(dir, sizeof dir, "%s/kodiak", cfg);
+    else
+        snprintf(dir, sizeof dir, "%s/.config/kodiak", getenv("HOME") ? getenv("HOME") : ".");
+    snprintf(path, sizeof path, "%s/known_servers", dir);
+    snprintf(key, sizeof key, "%s:%d", host, port);
+    fp_text(fp, text);
+    int seen_other = 0;
+    FILE *f = fopen(path, "r");
+    while (f && fgets(line, sizeof line, f)) {
+        char k[300], v[100];
+        if (sscanf(line, "%299s %99s", k, v) == 2 && !strcmp(k, key)) {
+            if (!strcmp(v, text)) {
+                fclose(f);
+                return 1;
+            }
+            seen_other = 1;
+        }
+    }
+    if (f)
+        fclose(f);
+    if (seen_other)
+        out("WARNING: %s is NOT presenting the identity it had before.\n"
+            "Someone may be intercepting the connection, or the server was reinstalled.\n", key);
+    else
+        out("First connection to %s.\n", key);
+    out("Fingerprint: %s\nTrust it? (yes/no) ", text);
+    if (!fgets(answer, sizeof answer, stdin) || strncasecmp(answer, "y", 1))
+        return 0;
+    char parent[1024];
+    snprintf(parent, sizeof parent, "%s", dir);
+    char *slash = strrchr(parent, '/');
+    if (slash) {
+        *slash = 0;
+        mkdir(parent, 0700);
+    }
+    mkdir(dir, 0700);
+    /* rewrite the file without any older entry for this server */
+    char tmp[1110];
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    FILE *o = fopen(tmp, "w");
+    if (!o)
+        return 1;       /* trusted for this session only */
+    f = fopen(path, "r");
+    while (f && fgets(line, sizeof line, f)) {
+        char k[300];
+        if (sscanf(line, "%299s", k) == 1 && strcmp(k, key))
+            fputs(line, o);
+    }
+    if (f)
+        fclose(f);
+    fprintf(o, "%s %s\n", key, text);
+    fclose(o);
+    rename(tmp, path);
+    return 2;           /* newly trusted: the caller reconnects, the server has stopped waiting */
+}
+
+static Conn *open_trusted(void)
+{
+    char err[300];
+    for (int i = 0; i < 2; i++) {
+        Conn *c = conn_open(host, port, err, sizeof err);
+        if (!c) {
+            out("%s\n", err);
+            return NULL;
+        }
+        int t = trusted(conn_fingerprint(c));
+        if (t == 1)
+            return c;
+        conn_close(c);
+        if (t == 0)
+            return NULL;
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------ commands */
+
+static void cmd_who(void)
+{
+    out("%d online:\n", nusers);
+    for (int i = 0; i < nusers; i++)
+        out("  %s%s%s\n", users[i].nick, (users[i].perms & P_KICK) ? "  (admin)" : "", users[i].id == my_id ? "  (you)" : "");
+}
+
+static User *by_nick(const char *nick)
+{
+    for (int i = 0; i < nusers; i++)
+        if (!strcasecmp(users[i].nick, nick))
+            return &users[i];
+    out("! Nobody called \"%s\" is online. /who lists who is.\n", nick);
+    return NULL;
+}
+
+static void cmd_rooms(Buf *b)
+{
+    size_t pos = 0, l;
+    uint16_t id;
+    const uint8_t *d;
+    int n = 0;
+    if (!call(b, next(b, T_ROOM_LIST)))
+        return;
+    while (msg_next(&reply, &pos, &id, &d, &l))
+        if (id == F_ROOM && l > 8) {
+            char name[64] = "";
+            memcpy(name, d + 8, l - 8 < sizeof name - 1 ? l - 8 : sizeof name - 1);
+            text_clean(name, 0);
+            out("  %u  %s  (%u)%s\n", rd32(d), name, rd32(d + 4) & ~FLAG_TOP, (rd32(d + 4) & FLAG_TOP) ? "  private" : "");
+            n++;
+        }
+    out(n ? "Join one with /join NUMBER [password].\n" : "No rooms are open. Make one with /newroom NAME [password].\n");
+}
+
+static void cmd_join(Buf *b, uint32_t id, const char *pw)
+{
+    if (room) {
+        uint32_t t = next(b, T_ROOM_LEAVE);
+        msg_u32(b, F_ROOM_ID, room);
+        call(b, t);
+        room = 0;
+    }
+    uint32_t t = next(b, T_ROOM_JOIN);
+    msg_u32(b, F_ROOM_ID, id);
+    if (pw && *pw)
+        msg_str(b, F_PASSWORD, pw);
+    if (!call(b, t))
+        return;
+    char *name = str(&reply, F_NAME, 0), *topic = str(&reply, F_TEXT, 0);
+    room = id;
+    snprintf(room_name, sizeof room_name, "%s", name);
+    out("-- you are now talking in %s%s%s. /leave returns to the main chat.\n", name, *topic ? ": " : "", topic);
+    free(name);
+    free(topic);
+}
+
+static void cmd_ls(Buf *b, const char *path)
+{
+    size_t pos = 0, l;
+    uint16_t id;
+    const uint8_t *d;
+    uint32_t t = next(b, T_FILE_LIST);
+    msg_str(b, F_PATH, path);
+    if (!call(b, t))
+        return;
+    char *note = str(&reply, F_TEXT, 0);
+    out("/%s%s%s%s\n", path, *note ? "   (" : "", note, *note ? ")" : "");
+    free(note);
+    while (msg_next(&reply, &pos, &id, &d, &l)) {
+        if (id != F_ENTRY || l < 18 || l - 17 > 255)
+            continue;
+        char name[256], sz[32];
+        memcpy(name, d + 17, l - 17);
+        name[l - 17] = 0;
+        text_clean(name, 0);
+        human(rd64(d + 1), sz, sizeof sz);
+        out(d[0] == 1 ? "  %s/\n" : "  %-40s %10s\n", name, sz);
+    }
+}
+
+/* One transfer at a time, with a progress line; the terminal waits for it. */
+static void run_xfer(int upload, const char *local, const char *name, uint64_t size)
+{
+    Xfer *x = calloc(1, sizeof *x);
+    size_t l;
+    const uint8_t *tok = msg_get(&reply, F_TOKEN, &l);
+    if (!tok || l != 16) {
+        free(x);
+        return;
+    }
+    memcpy(x->token, tok, 16);
+    memcpy(x->fp, conn_fingerprint(conn), 32);
+    snprintf(x->host, sizeof x->host, "%s", host);
+    x->port = port;
+    snprintf(x->local, sizeof x->local, "%s", local);
+    snprintf(x->name, sizeof x->name, "%s", name);
+    x->upload = upload;
+    x->size = size;
+    if (!upload)
+        msg_get_u64(&reply, F_SIZE, &x->size);
+    msg_get_u64(&reply, F_OFFSET, &x->offset);
+    x->notify_fd = xpipe[1];
+    xfer_start(x);
+    while (x->state == XF_RUN) {
+        struct pollfd p[2] = { { xpipe[0], POLLIN, 0 }, { conn_fd(conn), POLLIN, 0 } };
+        char c, a[32], bsz[32];
+        poll(p, 2, 500);
+        if (p[0].revents && read(xpipe[0], &c, 1) < 0) { /* drained */ }
+        if (conn_pump(conn, on_frame, NULL) < 0)
+            lost();
+        human(x->done, a, sizeof a);
+        human(x->size, bsz, sizeof bsz);
+        out("\r  %s: %s of %s   ", name, a, bsz);
+    }
+    out(x->state == XF_DONE ? "\r  %s: done.                         \n" : "\r  %s: failed: %s\n", name, x->err);
+    free(x);
+}
+
+static void cmd_get(Buf *b, const char *name)
+{
+    char remote[1300], local[1100], part[1110];
+    struct stat sb;
+    uint64_t have = 0;
+    if (strchr(name, '/') || name[0] == '.') {
+        out("! Give a file name in the current folder (/ls shows them, /cd changes folder).\n");
+        return;
+    }
+    snprintf(remote, sizeof remote, "%s%s%s", cwd, *cwd ? "/" : "", name);
+    snprintf(local, sizeof local, "%s", name);
+    snprintf(part, sizeof part, "%s.part", local);
+    if (!stat(local, &sb)) {
+        out("! %s already exists here. Move it away first.\n", local);
+        return;
+    }
+    if (!stat(part, &sb))
+        have = (uint64_t)sb.st_size;            /* resume */
+    uint32_t t = next(b, T_FILE_DOWNLOAD);
+    msg_str(b, F_PATH, remote);
+    msg_u64(b, F_OFFSET, have);
+    if (call(b, t))
+        run_xfer(0, local, name, 0);
+}
+
+static void cmd_put(Buf *b, const char *local)
+{
+    struct stat sb;
+    char remote[1300];
+    const char *name = strrchr(local, '/');
+    name = name ? name + 1 : local;
+    if (stat(local, &sb) || !S_ISREG(sb.st_mode)) {
+        out("! %s is not a file.\n", local);
+        return;
+    }
+    snprintf(remote, sizeof remote, "%s%s%s", cwd, *cwd ? "/" : "", name);
+    uint32_t t = next(b, T_FILE_UPLOAD);
+    msg_str(b, F_PATH, remote);
+    msg_u64(b, F_SIZE, (uint64_t)sb.st_size);
+    if (call(b, t))
+        run_xfer(1, local, name, (uint64_t)sb.st_size);
+}
+
+static void cmd_news(Buf *b)
+{
+    size_t pos = 0, l;
+    uint16_t id;
+    const uint8_t *d;
+    int n = 0;
+    if (!call(b, next(b, T_NEWS_LIST)))
+        return;
+    while (msg_next(&reply, &pos, &id, &d, &l)) {
+        if (id != F_POST || l < 18)
+            continue;
+        size_t al = rd16(d + 16);
+        if (18 + al > l)
+            continue;
+        char author[64] = "", subject[200] = "", date[32];
+        time_t t = (time_t)rd64(d + 8);
+        memcpy(author, d + 18, al < sizeof author - 1 ? al : sizeof author - 1);
+        memcpy(subject, d + 18 + al, l - 18 - al < sizeof subject - 1 ? l - 18 - al : sizeof subject - 1);
+        text_clean(author, 0);
+        text_clean(subject, 0);
+        strftime(date, sizeof date, "%b %d", localtime(&t));
+        out("  %4u  %s%s  (%s, %s)\n", rd32(d), rd32(d + 4) ? "  re: " : "", subject, author, date);
+        n++;
+    }
+    out(n ? "Read one with /read NUMBER.\n" : "The news board is empty.\n");
+}
+
+static void help(void)
+{
+    out("Type a line to say it. Commands:\n"
+        "  /who                      who is online\n"
+        "  /msg NICK TEXT            private message\n"
+        "  /me TEXT                  an action\n"
+        "  /nick NAME                change your nickname\n"
+        "  /rooms                    list rooms         /join N [PASSWORD]   /leave\n"
+        "  /newroom NAME [PASSWORD]  make a room        /topic TEXT\n"
+        "  /ls   /cd FOLDER   /get FILE   /put LOCALFILE   /find TEXT\n"
+        "  /news   /read N   /post SUBJECT | TEXT   /reply N | TEXT\n"
+        "  /members                  everyone with an account\n"
+        "  /mail NAME TEXT           leave a message for someone who is away\n"
+        "  /passwd                   change your password\n"
+        "  /quit\n");
+}
+
+static void command(Buf *b, char *line)
+{
+    char *arg = strchr(line, ' ');
+    uint32_t t;
+    if (arg) {
+        *arg++ = 0;
+        while (*arg == ' ')
+            arg++;
+    } else
+        arg = line + strlen(line);
+
+    if (!strcmp(line, "/help") || !strcmp(line, "/?"))
+        help();
+    else if (!strcmp(line, "/quit") || !strcmp(line, "/exit"))
+        exit(0);
+    else if (!strcmp(line, "/who"))
+        cmd_who();
+    else if (!strcmp(line, "/me") && *arg) {
+        t = next(b, T_CHAT_SEND);
+        if (room)
+            msg_u32(b, F_ROOM_ID, room);
+        msg_str(b, F_TEXT, arg);
+        msg_u8(b, F_EMOTE, 1);
+        call(b, t);
+    } else if (!strcmp(line, "/msg") && *arg) {
+        char *text = strchr(arg, ' ');
+        User *u;
+        if (!text) {
+            out("! /msg NICK TEXT\n");
+            return;
+        }
+        *text++ = 0;
+        if ((u = by_nick(arg))) {
+            t = next(b, T_PM_SEND);
+            msg_u32(b, F_USER_ID, u->id);
+            msg_str(b, F_TEXT, text);
+            if (call(b, t))
+                out("-> %s: %s\n", u->nick, text);
+        }
+    } else if (!strcmp(line, "/nick") && *arg) {
+        t = next(b, T_SET_NICK);
+        msg_str(b, F_NICK, arg);
+        call(b, t);
+    } else if (!strcmp(line, "/rooms"))
+        cmd_rooms(b);
+    else if (!strcmp(line, "/join") && *arg) {
+        char *pw = strchr(arg, ' ');
+        if (pw)
+            *pw++ = 0;
+        cmd_join(b, (uint32_t)strtoul(arg, NULL, 10), pw);
+    } else if (!strcmp(line, "/newroom") && *arg) {
+        char *pw = strrchr(arg, ' ');
+        t = next(b, T_ROOM_CREATE);
+        if (pw && strchr(arg, ' ') == pw) {        /* "name password": exactly one space */
+            *pw++ = 0;
+            msg_str(b, F_PASSWORD, pw);
+        }
+        msg_str(b, F_NAME, arg);
+        if (call(b, t)) {
+            uint32_t id = 0;
+            msg_get_u32(&reply, F_ROOM_ID, &id);
+            cmd_join(b, id, NULL);
+        }
+    } else if (!strcmp(line, "/leave")) {
+        if (room) {
+            t = next(b, T_ROOM_LEAVE);
+            msg_u32(b, F_ROOM_ID, room);
+            call(b, t);
+            room = 0;
+            snprintf(room_name, sizeof room_name, "main chat");
+            out("-- back in the main chat\n");
+        }
+    } else if (!strcmp(line, "/topic") && room) {
+        t = next(b, T_ROOM_TOPIC);
+        msg_u32(b, F_ROOM_ID, room);
+        msg_str(b, F_TEXT, arg);
+        call(b, t);
+    } else if (!strcmp(line, "/ls"))
+        cmd_ls(b, *arg ? arg : cwd);
+    else if (!strcmp(line, "/cd")) {
+        char want[2200];
+        if (!*arg || !strcmp(arg, "/"))
+            want[0] = 0;
+        else if (!strcmp(arg, "..")) {
+            snprintf(want, sizeof want, "%s", cwd);
+            char *s = strrchr(want, '/');
+            if (s)
+                *s = 0;
+            else
+                want[0] = 0;
+        } else if (arg[0] == '/')
+            snprintf(want, sizeof want, "%s", arg + 1);
+        else
+            snprintf(want, sizeof want, "%s%s%s", cwd, *cwd ? "/" : "", arg);
+        t = next(b, T_FILE_LIST);
+        msg_str(b, F_PATH, want);
+        if (call(b, t)) {
+            snprintf(cwd, sizeof cwd, "%.1000s", want);
+            out("-- now in /%s\n", cwd);
+        }
+    } else if (!strcmp(line, "/get") && *arg)
+        cmd_get(b, arg);
+    else if (!strcmp(line, "/put") && *arg)
+        cmd_put(b, arg);
+    else if (!strcmp(line, "/find") && *arg) {
+        size_t pos = 0, l;
+        uint16_t id;
+        const uint8_t *d;
+        int n = 0;
+        t = next(b, T_FILE_SEARCH);
+        msg_str(b, F_TEXT, arg);
+        if (!call(b, t))
+            return;
+        while (msg_next(&reply, &pos, &id, &d, &l))
+            if (id == F_ENTRY && l >= 18 && l - 17 < 1200) {
+                char path[1200];
+                memcpy(path, d + 17, l - 17);
+                path[l - 17] = 0;
+                text_clean(path, 0);
+                out("  /%s%s\n", path, d[0] == 1 ? "/" : "");
+                n++;
+            }
+        if (!n)
+            out("Nothing found.\n");
+    } else if (!strcmp(line, "/news"))
+        cmd_news(b);
+    else if (!strcmp(line, "/read") && *arg) {
+        t = next(b, T_NEWS_GET);
+        msg_u32(b, F_NEWS_ID, (uint32_t)strtoul(arg, NULL, 10));
+        if (call(b, t)) {
+            char *s = str(&reply, F_SUBJECT, 0), *a = str(&reply, F_AUTHOR, 0), *body = str(&reply, F_BODY, 1);
+            out("\n%s\nfrom %s\n\n%s\n\n", s, a, body);
+            free(s);
+            free(a);
+            free(body);
+        }
+    } else if ((!strcmp(line, "/post") || !strcmp(line, "/reply")) && *arg) {
+        char *body = strchr(arg, '|');
+        if (!body) {
+            out("! /post SUBJECT | TEXT     or     /reply NUMBER | TEXT\n");
+            return;
+        }
+        *body++ = 0;
+        while (*body == ' ')
+            body++;
+        t = next(b, T_NEWS_POST);
+        if (!strcmp(line, "/reply")) {
+            msg_u32(b, F_PARENT_ID, (uint32_t)strtoul(arg, NULL, 10));
+            msg_str(b, F_SUBJECT, "Re:");
+        } else
+            msg_str(b, F_SUBJECT, arg);
+        msg_str(b, F_BODY, body);
+        if (call(b, t))
+            out("-- posted\n");
+    } else if (!strcmp(line, "/members")) {
+        size_t pos = 0, l;
+        uint16_t id;
+        const uint8_t *d;
+        if (!call(b, next(b, T_MEMBER_LIST)))
+            return;
+        while (msg_next(&reply, &pos, &id, &d, &l))
+            if (id == F_ACCOUNT && l > 4 && l - 4 < 60) {
+                char name[64];
+                memcpy(name, d + 4, l - 4);
+                name[l - 4] = 0;
+                text_clean(name, 0);
+                out("  %s%s\n", name, (rd32(d) & 1) ? "  (online)" : "");
+            }
+    } else if (!strcmp(line, "/mail") && *arg) {
+        char *text = strchr(arg, ' ');
+        if (!text) {
+            out("! /mail NAME TEXT\n");
+            return;
+        }
+        *text++ = 0;
+        t = next(b, T_MAIL_SEND);
+        msg_str(b, F_LOGIN, arg);
+        msg_str(b, F_TEXT, text);
+        if (call(b, t))
+            out("-- left for %s\n", arg);
+    } else if (!strcmp(line, "/passwd")) {
+        char old[200], new1[200];
+        char *p = getpass("Current password: ");
+        snprintf(old, sizeof old, "%s", p ? p : "");
+        p = getpass("New password: ");
+        snprintf(new1, sizeof new1, "%s", p ? p : "");
+        p = getpass("New password again: ");
+        if (!p || strcmp(p, new1))
+            out("! The two new passwords are not the same.\n");
+        else {
+            t = next(b, T_PASSWD);
+            msg_str(b, F_PASSWORD, old);
+            msg_str(b, F_NEW_PASSWORD, new1);
+            if (call(b, t))
+                out("-- password changed\n");
+        }
+        memset(old, 0, sizeof old);
+        memset(new1, 0, sizeof new1);
+    } else
+        out("! Unknown or incomplete command. /help lists them.\n");
+}
+
+int main(int argc, char **argv)
+{
+    const char *login = "", *nick = getenv("USER") ? getenv("USER") : "";
+    char line[4200], pass[200] = "";
+    Buf b = { 0 }, store = { 0 };
+    Msg m;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-l") && i + 1 < argc)
+            login = argv[++i];
+        else if (!strcmp(argv[i], "-n") && i + 1 < argc)
+            nick = argv[++i];
+        else if (argv[i][0] == '-' || host[0]) {
+            puts("kodiak-cli - terminal client for Kodiak servers\n\n"
+                 "usage: kodiak-cli [-l LOGIN] [-n NICK] host[:port]\n\n"
+                 "Without -l you join as a guest. Type /help once connected.");
+            return strcmp(argv[i], "-h") != 0;
+        } else {
+            snprintf(host, sizeof host, "%s", argv[i]);
+            char *colon = strrchr(host, ':');
+            if (colon && strchr(host, ':') == colon) {
+                *colon = 0;
+                port = atoi(colon + 1);
+            }
+        }
+    }
+    if (!host[0]) {
+        puts("usage: kodiak-cli [-l LOGIN] [-n NICK] host[:port]");
+        return 1;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    if (pipe(xpipe))
+        return 1;
+    if (*login) {
+        char *p = getpass("Password: ");
+        snprintf(pass, sizeof pass, "%s", p ? p : "");
+    }
+    if (!(conn = open_trusted()))
+        return 1;
+
+    msg_begin(&b, T_LOGIN, 1);
+    msg_u16(&b, F_VERSION, K_VERSION);
+    msg_str(&b, F_LOGIN, login);
+    msg_str(&b, F_PASSWORD, pass);
+    msg_str(&b, F_NICK, *nick ? nick : login);
+    msg_end(&b);
+    memset(pass, 0, sizeof pass);
+    if (conn_send(conn, &b) || conn_read_frame(conn, &store, &m)) {
+        out("The server closed the connection.\n");
+        return 1;
+    }
+    if (m.type != (T_LOGIN | T_OK)) {
+        char *t = str(&m, F_TEXT, 0);
+        out("Could not log in: %s\n", *t ? t : "refused");
+        return 1;
+    }
+    char *name = str(&m, F_SERVER_NAME, 0), *motd = str(&m, F_MOTD, 0), *mine = str(&m, F_NICK, 0);
+    msg_get_u32(&m, F_USER_ID, &my_id);
+    msg_get_u32(&m, F_PERMS, &perms);
+    out("Connected to %s as %s.\n%s\nType /help for commands.\n\n", name, mine, motd);
+    conn_set_nonblocking(conn);
+
+    if (call(&b, next(&b, T_USER_LIST))) {
+        size_t pos = 0, l;
+        uint16_t id;
+        const uint8_t *d;
+        while (msg_next(&reply, &pos, &id, &d, &l))
+            if (id == F_USER)
+                put_user(d, l);
+    }
+    uint32_t t = next(&b, T_CHAT_HISTORY);
+    msg_u32(&b, F_ROOM_ID, 0);
+    if (call(&b, t)) {
+        size_t pos = 0, l;
+        uint16_t id;
+        const uint8_t *d;
+        while (msg_next(&reply, &pos, &id, &d, &l)) {
+            if (id != F_LINE || l < 11 || 11 + (size_t)rd16(d + 9) > l || rd16(d + 9) > 99)
+                continue;
+            char who[100], *text = malloc(l);
+            size_t nl = rd16(d + 9);
+            memcpy(who, d + 11, nl);
+            who[nl] = 0;
+            memcpy(text, d + 11 + nl, l - 11 - nl);
+            text[l - 11 - nl] = 0;
+            text_clean(who, 0);
+            text_clean(text, 0);
+            stamp(rd64(d));
+            out(d[8] == 1 ? "* %s %s\n" : "<%s> %s\n", who, text);
+            free(text);
+        }
+    }
+
+    for (;;) {
+        struct pollfd p[2] = { { 0, POLLIN, 0 }, { conn_fd(conn), POLLIN, 0 } };
+        if (poll(p, 2, 30000) < 0 && errno != EINTR)
+            break;
+        if (conn_pump(conn, on_frame, NULL) < 0)
+            lost();
+        if (p[0].revents & (POLLIN | POLLHUP)) {
+            if (!fgets(line, sizeof line, stdin))
+                break;                              /* end of input: leave */
+            line[strcspn(line, "\r\n")] = 0;
+            if (!line[0])
+                continue;
+            if (line[0] == '/')
+                command(&b, line);
+            else {
+                t = next(&b, T_CHAT_SEND);
+                if (room)
+                    msg_u32(&b, F_ROOM_ID, room);
+                msg_str(&b, F_TEXT, line);
+                call(&b, t);
+            }
+        } else if (!p[1].revents) {
+            call(&b, next(&b, T_PING));             /* quiet for a while: keep the connection alive */
+        }
+    }
+    return 0;
+}

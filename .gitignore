@@ -4,3 +4,5 @@ client/*.o
 dockapp/wmkodiak
 tests/ktest
 tests/kfuzz
+client/kodiak-cli
+packaging/out/
