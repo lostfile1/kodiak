@@ -1,0 +1,176 @@
+/* End-to-end protocol test: drives a running kodiakd through every feature. */
+#include "../client/knet.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+static int fails;
+#define CHECK(c, what) do { if (c) printf("ok    %s\n", what); else { printf("FAIL  %s\n", what); fails++; } } while (0)
+
+static Conn *login(const char *host, int port, const char *user, const char *pw, const char *nick, Msg *m, Buf *st)
+{
+    char err[200];
+    Conn *c = conn_open(host, port, err, sizeof err);
+    if (!c) { printf("FAIL  connect: %s\n", err); exit(1); }
+    Buf b = {0};
+    msg_begin(&b, T_LOGIN, 1);
+    msg_u16(&b, F_VERSION, K_VERSION);
+    msg_str(&b, F_LOGIN, user); msg_str(&b, F_PASSWORD, pw); msg_str(&b, F_NICK, nick);
+    msg_end(&b);
+    conn_send(c, &b); buf_free(&b);
+    if (conn_read_frame(c, st, m)) { conn_close(c); return NULL; }
+    return c;
+}
+
+/* Send a request and wait for the frame with the same txn, counting events seen on the way. */
+static int events;
+static int call(Conn *c, Buf *b, uint32_t txn, Buf *st, Msg *m)
+{
+    msg_end(b);
+    if (conn_send(c, b)) return -1;
+    for (;;) {
+        if (conn_read_frame(c, st, m)) return -1;
+        if (m->txn == txn) return 0;
+        events++;
+    }
+}
+
+static int wait_event(Conn *c, uint16_t type, Buf *st, Msg *m)
+{
+    for (int i = 0; i < 20; i++) {
+        if (conn_read_frame(c, st, m)) return -1;
+        if (m->type == type) return 0;
+    }
+    return -1;
+}
+
+static int run_xfer(const char *host, int port, Conn *main, Msg *rep, int upload, const char *local, uint64_t size)
+{
+    Xfer *x = calloc(1, sizeof *x);
+    int p[2]; if (pipe(p)) return -1;
+    size_t l; const uint8_t *tok = msg_get(rep, F_TOKEN, &l);
+    if (!tok || l != 16) return -1;
+    memcpy(x->token, tok, 16);
+    memcpy(x->fp, conn_fingerprint(main), 32);
+    snprintf(x->host, sizeof x->host, "%s", host); x->port = port;
+    snprintf(x->local, sizeof x->local, "%s", local);
+    x->upload = upload; x->size = size; x->notify_fd = p[1];
+    msg_get_u64(rep, F_OFFSET, &x->offset);
+    xfer_start(x);
+    char ch; if (read(p[0], &ch, 1) != 1) return -1;
+    if (x->state != XF_DONE) printf("      transfer error: %s\n", x->err);
+    return x->state == XF_DONE ? 0 : -1;
+}
+
+int main(int argc, char **argv)
+{
+    const char *host = argc > 1 ? argv[1] : "127.0.0.1";
+    int port = argc > 2 ? atoi(argv[2]) : K_DEFAULT_PORT;
+    const char *pw = getenv("KTEST_PASSWORD") ? getenv("KTEST_PASSWORD") : "";
+    Buf st = {0}, st2 = {0}, b = {0}; Msg m, m2; uint32_t v; uint64_t v64;
+
+    Conn *bad = login(host, port, "admin", "definitely-wrong", "x", &m, &st);
+    CHECK(bad && m.type == T_ERROR, "wrong password is rejected");
+    conn_close(bad);
+
+    Conn *a = login(host, port, "admin", pw, "Alice", &m, &st);
+    CHECK(a && m.type == (T_LOGIN | T_OK), "admin login");
+    CHECK(msg_get_u32(&m, F_PERMS, &v) && v == 0x7ff, "admin has all permissions");
+    Conn *g = login(host, port, "", "", "Gus", &m2, &st2);
+    CHECK(g && m2.type == (T_LOGIN | T_OK), "guest login");
+    uint32_t gid = 0; msg_get_u32(&m2, F_USER_ID, &gid);
+
+    msg_begin(&b, T_USER_LIST, 2); CHECK(!call(a, &b, 2, &st, &m) && m.type == (T_USER_LIST | T_OK), "user list");
+    int n = 0; { size_t pos = 0, l; uint16_t id; const uint8_t *d; while (msg_next(&m, &pos, &id, &d, &l)) n += id == F_USER; }
+    CHECK(n == 2, "user list has both users");
+
+    msg_begin(&b, T_CHAT_SEND, 3); msg_str(&b, F_TEXT, "hello \xe2\x9c\x93 world");
+    CHECK(!call(a, &b, 3, &st, &m) && m.type == (T_CHAT_SEND | T_OK), "chat send");
+    CHECK(!wait_event(g, E_CHAT, &st2, &m2), "guest receives chat");
+    char *t = msg_dup_str(&m2, F_TEXT); CHECK(!strcmp(t, "hello \xe2\x9c\x93 world"), "chat text intact (UTF-8)"); free(t);
+
+    msg_begin(&b, T_PM_SEND, 4); msg_u32(&b, F_USER_ID, gid); msg_str(&b, F_TEXT, "psst");
+    CHECK(!call(a, &b, 4, &st, &m) && m.type == (T_PM_SEND | T_OK), "private message send");
+    CHECK(!wait_event(g, E_PM, &st2, &m2), "guest receives private message");
+    msg_begin(&b, T_PM_SEND, 5); msg_u32(&b, F_USER_ID, 1); msg_str(&b, F_TEXT, "hi");
+    CHECK(!call(g, &b, 5, &st2, &m2) && m2.type == T_ERROR, "guest may not send private messages");
+
+    /* files */
+    char up[] = "/tmp/ktest-up-XXXXXX"; int fd = mkstemp(up);
+    size_t size = 3 * 1024 * 1024 + 123; uint8_t *data = malloc(size);
+    for (size_t i = 0; i < size; i++) data[i] = (uint8_t)(i * 2654435761u >> 13);
+    if (write(fd, data, size) != (ssize_t)size) return 1;
+    close(fd);
+
+    msg_begin(&b, T_FILE_MKDIR, 6); msg_str(&b, F_PATH, "Test Folder");
+    CHECK(!call(a, &b, 6, &st, &m) && m.type == (T_FILE_MKDIR | T_OK), "create folder");
+    msg_begin(&b, T_FILE_UPLOAD, 7); msg_str(&b, F_PATH, "Test Folder/blob.bin"); msg_u64(&b, F_SIZE, size);
+    CHECK(!call(a, &b, 7, &st, &m) && m.type == (T_FILE_UPLOAD | T_OK), "upload ticket");
+    CHECK(!run_xfer(host, port, a, &m, 1, up, size), "upload 3 MB");
+    msg_begin(&b, T_FILE_UPLOAD, 8); msg_str(&b, F_PATH, "x.bin"); msg_u64(&b, F_SIZE, 10);
+    CHECK(!call(g, &b, 8, &st2, &m2) && m2.type == T_ERROR, "guest may not upload");
+
+    msg_begin(&b, T_FILE_LIST, 9); msg_str(&b, F_PATH, "Test Folder");
+    CHECK(!call(g, &b, 9, &st2, &m2) && m2.type == (T_FILE_LIST | T_OK), "file list");
+    size_t el; const uint8_t *e = msg_get(&m2, F_ENTRY, &el);
+    CHECK(e && el == 17 + 8 && e[0] == 0 && rd64(e + 1) == size && !memcmp(e + 17, "blob.bin", 8), "listing shows the upload with its size");
+
+    /* resumed download: pretend the first megabyte is already here */
+    char down[] = "/tmp/ktest-down-XXXXXX"; close(mkstemp(down)); unlink(down);
+    char part[64]; snprintf(part, sizeof part, "%s.part", down);
+    FILE *pf = fopen(part, "wb"); fwrite(data, 1, 1024 * 1024, pf); fclose(pf);
+    msg_begin(&b, T_FILE_DOWNLOAD, 10); msg_str(&b, F_PATH, "Test Folder/blob.bin"); msg_u64(&b, F_OFFSET, 1024 * 1024);
+    CHECK(!call(g, &b, 10, &st2, &m2) && m2.type == (T_FILE_DOWNLOAD | T_OK), "download ticket");
+    CHECK(msg_get_u64(&m2, F_SIZE, &v64) && v64 == size, "download ticket reports size");
+    CHECK(!run_xfer(host, port, g, &m2, 0, down, size), "download with resume");
+    uint8_t *back = malloc(size); FILE *df = fopen(down, "rb");
+    CHECK(df && fread(back, 1, size, df) == size && !memcmp(back, data, size), "downloaded bytes match the upload");
+    struct stat sb; CHECK(!stat(down, &sb) && !(sb.st_mode & 0111), "download has no execute bit");
+
+    const char *evil[] = { "../../etc/passwd", "/etc/passwd", "Test Folder/../../x", ".hidden", "a\\b", "Test Folder/.blob.bin.part" };
+    int blocked = 0;
+    for (int i = 0; i < 6; i++) {
+        msg_begin(&b, T_FILE_DOWNLOAD, 20 + i); msg_str(&b, F_PATH, evil[i]);
+        blocked += !call(g, &b, 20 + i, &st2, &m2) && m2.type == T_ERROR;
+    }
+    CHECK(blocked == 6, "path escapes and hidden names are refused");
+    msg_begin(&b, T_XFER, 1); msg_put(&b, F_TOKEN, "0123456789abcdef", 16);
+    { char err[100]; Conn *x = conn_open(host, port, err, sizeof err); Buf s3 = {0}; Msg m3; msg_end(&b); conn_send(x, &b);
+      CHECK(!conn_read_frame(x, &s3, &m3) && m3.type == T_ERROR, "forged transfer ticket is refused"); conn_close(x); }
+
+    msg_begin(&b, T_FILE_DELETE, 30); msg_str(&b, F_PATH, "Test Folder/blob.bin");
+    CHECK(!call(g, &b, 30, &st2, &m2) && m2.type == T_ERROR, "guest may not delete");
+    CHECK(!call(a, (msg_begin(&b, T_FILE_DELETE, 31), msg_str(&b, F_PATH, "Test Folder/blob.bin"), &b), 31, &st, &m) && m.type == (T_FILE_DELETE | T_OK), "admin deletes file");
+    CHECK(!call(a, (msg_begin(&b, T_FILE_DELETE, 32), msg_str(&b, F_PATH, "Test Folder"), &b), 32, &st, &m) && m.type == (T_FILE_DELETE | T_OK), "admin deletes folder");
+
+    /* news */
+    msg_begin(&b, T_NEWS_POST, 40); msg_str(&b, F_SUBJECT, "First post"); msg_str(&b, F_BODY, "Line one\nLine two");
+    CHECK(!call(a, &b, 40, &st, &m) && msg_get_u32(&m, F_NEWS_ID, &v), "news post");
+    uint32_t pid = v;
+    CHECK(!wait_event(g, E_NEWS_POSTED, &st2, &m2), "guest is told about the post");
+    msg_begin(&b, T_NEWS_POST, 41); msg_u32(&b, F_PARENT_ID, pid); msg_str(&b, F_SUBJECT, "Re: First post"); msg_str(&b, F_BODY, "reply");
+    CHECK(!call(a, &b, 41, &st, &m) && m.type == (T_NEWS_POST | T_OK), "news reply");
+    msg_begin(&b, T_NEWS_GET, 42); msg_u32(&b, F_NEWS_ID, pid);
+    CHECK(!call(g, &b, 42, &st2, &m2) && m2.type == (T_NEWS_GET | T_OK), "news read");
+    t = msg_dup_str(&m2, F_BODY); CHECK(!strcmp(t, "Line one\nLine two"), "news body intact"); free(t);
+    msg_begin(&b, T_NEWS_POST, 43); msg_str(&b, F_SUBJECT, "spam"); msg_str(&b, F_BODY, "x");
+    CHECK(!call(g, &b, 43, &st2, &m2) && m2.type == T_ERROR, "guest may not post news");
+    msg_begin(&b, T_NEWS_DELETE, 44); msg_u32(&b, F_NEWS_ID, pid);
+    CHECK(!call(a, &b, 44, &st, &m) && m.type == (T_NEWS_DELETE | T_OK), "delete thread");
+    msg_begin(&b, T_NEWS_LIST, 45);
+    int left = call(a, &b, 45, &st, &m) ? 1 : 0;
+    { size_t pos = 0, l; uint16_t id; const uint8_t *d;
+      while (msg_next(&m, &pos, &id, &d, &l)) left += id == F_POST && l >= 8 && (rd32(d) == pid || rd32(d + 4) == pid); }
+    CHECK(left == 0, "thread and reply are gone");
+
+    msg_begin(&b, T_KICK, 50); msg_u32(&b, F_USER_ID, gid);
+    CHECK(!call(a, &b, 50, &st, &m) && m.type == (T_KICK | T_OK), "kick");
+    CHECK(!wait_event(g, E_KICKED, &st2, &m2), "guest is told they were kicked");
+    CHECK(conn_read_frame(g, &st2, &m2) != 0, "kicked connection closes");
+
+    unlink(up); unlink(down);
+    printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "ALL PASSED", fails, fails == 1 ? "" : "s");
+    return fails != 0;
+}

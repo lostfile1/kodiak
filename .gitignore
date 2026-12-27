@@ -1,0 +1,5 @@
+server/target/
+client/kodiak
+client/*.o
+dockapp/wmkodiak
+tests/ktest

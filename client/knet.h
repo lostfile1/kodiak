@@ -1,0 +1,89 @@
+/* Kodiak client: wire protocol and network layer (see doc/PROTOCOL.md). */
+#ifndef KNET_H
+#define KNET_H
+#include <stdint.h>
+#include <stddef.h>
+#include <pthread.h>
+
+#define K_VERSION 1
+#define K_DEFAULT_PORT 10700
+
+enum {
+    T_LOGIN = 0x01, T_SET_NICK = 0x02, T_USER_LIST = 0x03,
+    T_CHAT_SEND = 0x10, T_PM_SEND = 0x11,
+    T_FILE_LIST = 0x20, T_FILE_DOWNLOAD = 0x21, T_FILE_UPLOAD = 0x22,
+    T_FILE_MKDIR = 0x23, T_FILE_DELETE = 0x24,
+    T_NEWS_LIST = 0x30, T_NEWS_GET = 0x31, T_NEWS_POST = 0x32, T_NEWS_DELETE = 0x33,
+    T_KICK = 0x40, T_BROADCAST = 0x41, T_XFER = 0x50, T_PING = 0x7f,
+    T_OK = 0x8000, T_ERROR = 0xffff,
+    E_CHAT = 0x101, E_PM = 0x102, E_USER_JOIN = 0x103, E_USER_LEAVE = 0x104,
+    E_USER_CHANGE = 0x105, E_NEWS_POSTED = 0x106, E_BROADCAST = 0x107,
+    E_KICKED = 0x108, E_NEWS_DELETED = 0x109
+};
+
+enum {
+    F_TEXT = 1, F_LOGIN, F_PASSWORD, F_NICK, F_ICON, F_USER_ID, F_PERMS,
+    F_SERVER_NAME, F_MOTD, F_USER, F_PATH, F_OFFSET, F_SIZE, F_TOKEN, F_ENTRY,
+    F_NEWS_ID, F_PARENT_ID, F_SUBJECT, F_BODY, F_POST, F_EMOTE, F_ERR_CODE,
+    F_VERSION, F_TIME, F_AUTHOR
+};
+
+enum {
+    P_CHAT = 1, P_PM = 2, P_DOWNLOAD = 4, P_UPLOAD = 8, P_MKDIR = 16,
+    P_DELETE = 32, P_NEWS_READ = 64, P_NEWS_POST = 128, P_NEWS_DELETE = 256,
+    P_KICK = 512, P_BROADCAST = 1024
+};
+
+typedef struct { uint8_t *d; size_t len, cap; } Buf;
+void buf_free(Buf *b);
+void msg_begin(Buf *b, uint16_t type, uint32_t txn);
+void msg_put(Buf *b, uint16_t id, const void *data, size_t len);
+void msg_str(Buf *b, uint16_t id, const char *s);
+void msg_u8(Buf *b, uint16_t id, uint8_t v);
+void msg_u16(Buf *b, uint16_t id, uint16_t v);
+void msg_u32(Buf *b, uint16_t id, uint32_t v);
+void msg_u64(Buf *b, uint16_t id, uint64_t v);
+void msg_end(Buf *b);
+
+typedef struct { uint16_t type; uint32_t txn; const uint8_t *body; size_t len; } Msg;
+int msg_next(const Msg *m, size_t *pos, uint16_t *id, const uint8_t **data, size_t *len);
+const uint8_t *msg_get(const Msg *m, uint16_t id, size_t *len);
+char *msg_dup_str(const Msg *m, uint16_t id);          /* malloc'd, "" if absent */
+int msg_get_u32(const Msg *m, uint16_t id, uint32_t *out);
+int msg_get_u64(const Msg *m, uint16_t id, uint64_t *out);
+uint16_t rd16(const uint8_t *p);
+uint32_t rd32(const uint8_t *p);
+uint64_t rd64(const uint8_t *p);
+
+typedef struct Conn Conn;
+Conn *conn_open(const char *host, int port, char *err, size_t errlen);
+void conn_close(Conn *c);
+int conn_fd(Conn *c);
+const uint8_t *conn_fingerprint(Conn *c);              /* 32 bytes, SHA-256 of the server certificate */
+void fp_text(const uint8_t fp[32], char out[96]);
+void conn_set_nonblocking(Conn *c);
+int conn_send(Conn *c, Buf *b);                        /* 0 on success */
+int conn_read_frame(Conn *c, Buf *store, Msg *out);    /* blocking; 0 on success */
+/* Read whatever has arrived and hand over each complete frame. -1 when the connection is gone. */
+int conn_pump(Conn *c, void (*cb)(const Msg *m, void *ud), void *ud);
+
+enum { XF_RUN, XF_DONE, XF_FAIL, XF_CANCEL };
+typedef struct Xfer {
+    int id, upload;
+    char host[256];
+    int port;
+    uint8_t token[16], fp[32];
+    char local[4096];        /* final local path */
+    char name[256];
+    char remote_dir[1024];
+    uint64_t size, offset;
+    volatile uint64_t done;
+    volatile int state, cancel;
+    char err[200];
+    int notify_fd;
+    pthread_t th;
+    uint64_t last_done;      /* for the UI's speed estimate */
+    double speed;
+} Xfer;
+void xfer_start(Xfer *x);
+#endif

@@ -1,0 +1,26 @@
+Adding Kodiak to Window Maker's root menu
+-----------------------------------------
+
+Plain-text menu (~/GNUstep/Defaults/WMRootMenu in old style, or ~/GNUstep/Library/WindowMaker/menu):
+
+    "Kodiak" EXEC kodiak
+    "Kodiak status dockapp" EXEC wmkodiak
+
+Property-list menu (~/GNUstep/Defaults/WMRootMenu), add inside a submenu:
+
+    (Kodiak, EXEC, kodiak),
+    ("Kodiak status dockapp", EXEC, wmkodiak),
+
+Docking
+-------
+
+Start kodiak, then drag its application icon onto the dock. Right-click the
+docked icon, choose Settings, and tick "Start when Window Maker is started"
+if you want it at login. Do the same with wmkodiak (drag it by its edge).
+
+To have a server bookmark open straight from the dock, set the docked icon's
+command to, for example:   kodiak my.server.example
+
+Private messages arrive as miniwindows and set the urgency hint. If you want
+the dock icon to bounce for them, turn on "Bounce when the application wants
+attention" in WPrefs (Icon Preferences).

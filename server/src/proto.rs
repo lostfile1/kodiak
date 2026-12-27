@@ -1,0 +1,189 @@
+//! Kodiak wire protocol, version 1. See doc/PROTOCOL.md.
+use std::io;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+pub const VERSION: u16 = 1;
+pub const MAX_INBOUND_FRAME: usize = 256 * 1024;
+
+// Requests (client -> server). A successful reply is the type | 0x8000.
+pub const T_LOGIN: u16 = 0x01;
+pub const T_SET_NICK: u16 = 0x02;
+pub const T_USER_LIST: u16 = 0x03;
+pub const T_CHAT_SEND: u16 = 0x10;
+pub const T_PM_SEND: u16 = 0x11;
+pub const T_FILE_LIST: u16 = 0x20;
+pub const T_FILE_DOWNLOAD: u16 = 0x21;
+pub const T_FILE_UPLOAD: u16 = 0x22;
+pub const T_FILE_MKDIR: u16 = 0x23;
+pub const T_FILE_DELETE: u16 = 0x24;
+pub const T_NEWS_LIST: u16 = 0x30;
+pub const T_NEWS_GET: u16 = 0x31;
+pub const T_NEWS_POST: u16 = 0x32;
+pub const T_NEWS_DELETE: u16 = 0x33;
+pub const T_KICK: u16 = 0x40;
+pub const T_BROADCAST: u16 = 0x41;
+pub const T_XFER: u16 = 0x50;
+pub const T_PING: u16 = 0x7f;
+pub const T_OK: u16 = 0x8000;
+pub const T_ERROR: u16 = 0xffff;
+
+// Events (server -> client, txn 0).
+pub const E_CHAT: u16 = 0x101;
+pub const E_PM: u16 = 0x102;
+pub const E_USER_JOIN: u16 = 0x103;
+pub const E_USER_LEAVE: u16 = 0x104;
+pub const E_USER_CHANGE: u16 = 0x105;
+pub const E_NEWS_POSTED: u16 = 0x106;
+pub const E_BROADCAST: u16 = 0x107;
+pub const E_KICKED: u16 = 0x108;
+pub const E_NEWS_DELETED: u16 = 0x109;
+
+// Fields.
+pub const F_TEXT: u16 = 1;
+pub const F_LOGIN: u16 = 2;
+pub const F_PASSWORD: u16 = 3;
+pub const F_NICK: u16 = 4;
+pub const F_ICON: u16 = 5;
+pub const F_USER_ID: u16 = 6;
+pub const F_PERMS: u16 = 7;
+pub const F_SERVER_NAME: u16 = 8;
+pub const F_MOTD: u16 = 9;
+pub const F_USER: u16 = 10;
+pub const F_PATH: u16 = 11;
+pub const F_OFFSET: u16 = 12;
+pub const F_SIZE: u16 = 13;
+pub const F_TOKEN: u16 = 14;
+pub const F_ENTRY: u16 = 15;
+pub const F_NEWS_ID: u16 = 16;
+pub const F_PARENT_ID: u16 = 17;
+pub const F_SUBJECT: u16 = 18;
+pub const F_BODY: u16 = 19;
+pub const F_POST: u16 = 20;
+pub const F_EMOTE: u16 = 21;
+pub const F_ERR_CODE: u16 = 22;
+pub const F_VERSION: u16 = 23;
+pub const F_TIME: u16 = 24;
+pub const F_AUTHOR: u16 = 25;
+
+// Error codes.
+pub const ERR_BAD_REQUEST: u16 = 1;
+pub const ERR_AUTH: u16 = 2;
+pub const ERR_DENIED: u16 = 3;
+pub const ERR_NOT_FOUND: u16 = 4;
+pub const ERR_EXISTS: u16 = 5;
+pub const ERR_FULL: u16 = 6;
+pub const ERR_INTERNAL: u16 = 7;
+
+// Permission bits.
+pub const P_CHAT: u32 = 1;
+pub const P_PM: u32 = 2;
+pub const P_DOWNLOAD: u32 = 4;
+pub const P_UPLOAD: u32 = 8;
+pub const P_MKDIR: u32 = 16;
+pub const P_DELETE: u32 = 32;
+pub const P_NEWS_READ: u32 = 64;
+pub const P_NEWS_POST: u32 = 128;
+pub const P_NEWS_DELETE: u32 = 256;
+pub const P_KICK: u32 = 512;
+pub const P_BROADCAST: u32 = 1024;
+pub const P_ADMIN: u32 = 0x7ff;
+pub const P_USER: u32 = P_CHAT | P_PM | P_DOWNLOAD | P_UPLOAD | P_MKDIR | P_NEWS_READ | P_NEWS_POST;
+pub const P_GUEST: u32 = P_CHAT | P_DOWNLOAD | P_NEWS_READ;
+
+#[derive(Debug, Clone)]
+pub struct Msg {
+    pub ty: u16,
+    pub txn: u32,
+    pub fields: Vec<(u16, Vec<u8>)>,
+}
+
+impl Msg {
+    pub fn new(ty: u16, txn: u32) -> Self {
+        Msg { ty, txn, fields: Vec::new() }
+    }
+    pub fn bytes(mut self, id: u16, v: impl Into<Vec<u8>>) -> Self {
+        self.fields.push((id, v.into()));
+        self
+    }
+    pub fn str(self, id: u16, s: &str) -> Self {
+        self.bytes(id, s.as_bytes().to_vec())
+    }
+    pub fn u8(self, id: u16, v: u8) -> Self {
+        self.bytes(id, vec![v])
+    }
+    pub fn u16(self, id: u16, v: u16) -> Self {
+        self.bytes(id, v.to_be_bytes().to_vec())
+    }
+    pub fn u32(self, id: u16, v: u32) -> Self {
+        self.bytes(id, v.to_be_bytes().to_vec())
+    }
+    pub fn u64(self, id: u16, v: u64) -> Self {
+        self.bytes(id, v.to_be_bytes().to_vec())
+    }
+    pub fn get(&self, id: u16) -> Option<&[u8]> {
+        self.fields.iter().find(|(i, _)| *i == id).map(|(_, v)| v.as_slice())
+    }
+    pub fn get_str(&self, id: u16) -> Option<&str> {
+        self.get(id).and_then(|b| std::str::from_utf8(b).ok())
+    }
+    pub fn get_u16(&self, id: u16) -> Option<u16> {
+        self.get(id).and_then(|b| b.try_into().ok()).map(u16::from_be_bytes)
+    }
+    pub fn get_u32(&self, id: u16) -> Option<u32> {
+        self.get(id).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes)
+    }
+    pub fn get_u64(&self, id: u16) -> Option<u64> {
+        self.get(id).and_then(|b| b.try_into().ok()).map(u64::from_be_bytes)
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let body: usize = 6 + self.fields.iter().map(|(_, v)| 6 + v.len()).sum::<usize>();
+        let mut out = Vec::with_capacity(4 + body);
+        out.extend_from_slice(&(body as u32).to_be_bytes());
+        out.extend_from_slice(&self.ty.to_be_bytes());
+        out.extend_from_slice(&self.txn.to_be_bytes());
+        for (id, v) in &self.fields {
+            out.extend_from_slice(&id.to_be_bytes());
+            out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            out.extend_from_slice(v);
+        }
+        out
+    }
+    pub fn decode(buf: &[u8]) -> io::Result<Msg> {
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed frame");
+        if buf.len() < 6 {
+            return Err(bad());
+        }
+        let ty = u16::from_be_bytes([buf[0], buf[1]]);
+        let txn = u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]);
+        let mut fields = Vec::new();
+        let mut p = 6;
+        while p < buf.len() {
+            if buf.len() - p < 6 {
+                return Err(bad());
+            }
+            let id = u16::from_be_bytes([buf[p], buf[p + 1]]);
+            let len = u32::from_be_bytes([buf[p + 2], buf[p + 3], buf[p + 4], buf[p + 5]]) as usize;
+            p += 6;
+            if buf.len() - p < len {
+                return Err(bad());
+            }
+            fields.push((id, buf[p..p + len].to_vec()));
+            p += len;
+        }
+        Ok(Msg { ty, txn, fields })
+    }
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Msg> {
+    let len = r.read_u32().await? as usize;
+    if !(6..=MAX_INBOUND_FRAME).contains(&len) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad frame length"));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).await?;
+    Msg::decode(&buf)
+}
+
+pub fn error(txn: u32, code: u16, text: &str) -> Msg {
+    Msg::new(T_ERROR, txn).u16(F_ERR_CODE, code).str(F_TEXT, text)
+}
