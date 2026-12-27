@@ -1,8 +1,10 @@
 /* End-to-end protocol test: drives a running kodiakd through every feature. */
 #include "../client/knet.h"
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -70,6 +72,7 @@ int main(int argc, char **argv)
     int port = argc > 2 ? atoi(argv[2]) : K_DEFAULT_PORT;
     const char *pw = getenv("KTEST_PASSWORD") ? getenv("KTEST_PASSWORD") : "";
     Buf st = {0}, st2 = {0}, b = {0}; Msg m, m2; uint32_t v; uint64_t v64;
+    signal(SIGPIPE, SIG_IGN);
 
     Conn *bad = login(host, port, "admin", "definitely-wrong", "x", &m, &st);
     CHECK(bad && m.type == T_ERROR, "wrong password is rejected");
@@ -82,6 +85,14 @@ int main(int argc, char **argv)
     CHECK(g && m2.type == (T_LOGIN | T_OK), "guest login");
     uint32_t gid = 0; msg_get_u32(&m2, F_USER_ID, &gid);
 
+    { Buf s3 = {0}; Msg m3; Conn *imp = login(host, port, "", "", "admin", &m3, &s3);
+      char *given = imp ? msg_dup_str(&m3, F_NICK) : strdup("");
+      CHECK(imp && strcmp(given, "admin") && !strncmp(given, "admin-", 6), "a guest cannot wear an account's name");
+      free(given); conn_close(imp);
+      imp = login(host, port, "", "", "ALICE", &m3, &s3); given = imp ? msg_dup_str(&m3, F_NICK) : strdup("");
+      CHECK(imp && strcasecmp(given, "alice"), "nor a name someone online is using");
+      free(given); conn_close(imp); usleep(200000);
+    }
     msg_begin(&b, T_USER_LIST, 2); CHECK(!call(a, &b, 2, &st, &m) && m.type == (T_USER_LIST | T_OK), "user list");
     int n = 0; { size_t pos = 0, l; uint16_t id; const uint8_t *d; while (msg_next(&m, &pos, &id, &d, &l)) n += id == F_USER; }
     CHECK(n == 2, "user list has both users");

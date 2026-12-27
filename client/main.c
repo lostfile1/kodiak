@@ -25,7 +25,7 @@
 #include <sys/wait.h>
 #include "knet.h"
 
-#define KODIAK_VERSION "0.3.0"
+#define KODIAK_VERSION "0.3.1"
 
 enum { TAB_CHAT, TAB_FILES, TAB_NEWS, TAB_XFERS };
 enum { K_NONE, K_USERS, K_FILES, K_DL, K_UL, K_RELOAD_FILES, K_NEWS, K_NEWSGET,
@@ -733,7 +733,7 @@ static PM *pm_open(uint32_t uid, const char *nick, int focus)
     PM *p;
     char title[160];
     for (p = A.pms; p; p = p->next)
-        if (p->uid == uid) {
+        if (uid && p->uid == uid) {
             if (focus)
                 XMapRaised(A.dpy, WMWidgetXID(p->win));
             return p;
@@ -965,6 +965,11 @@ static void walk_reply(const Msg *m, const char *remote, const char *local, int 
         name[l - 17] = 0;
         if (strchr(name, '/') || name[0] == '.' || strlen(name) != l - 17)
             continue;                           /* same suspicion as the file list */
+        char checked[256];
+        memcpy(checked, name, sizeof checked);
+        text_clean(checked, 0);
+        if (strcmp(checked, name))
+            continue;
         join_path(r, sizeof r, remote, name);
         if (snprintf(lp, sizeof lp, "%s/%s", local, name) >= (int)sizeof lp)
             continue;
@@ -1652,6 +1657,7 @@ static void got_room_join(const Msg *m)
 {
     uint32_t id = 0;
     char *name = msg_dup_str(m, F_NAME);
+    text_clean(name, 0);
     size_t pos = 0, l;
     uint16_t fid;
     const uint8_t *d;
@@ -1695,6 +1701,7 @@ static void got_rooms(const Msg *m)
             r->id = rd32(d);
             r->count = rd32(d + 4);
             memcpy(r->name, d + 8, l - 8 < sizeof r->name - 1 ? l - 8 : sizeof r->name - 1);
+            text_clean(r->name, 0);
         }
     if (!A.rwin)
         return;
@@ -1852,6 +1859,8 @@ static void tracker_fetch(WMWidget *w, void *d)
             memcpy(e.name, p + 10 + hl, nl < sizeof e.name - 1 ? nl : sizeof e.name - 1);
             size_t dl = l - 10 - hl - nl;
             memcpy(e.desc, p + 10 + hl + nl, dl < sizeof e.desc - 1 ? dl : sizeof e.desc - 1);
+            text_clean(e.name, 0);
+            text_clean(e.desc, 0);
             if (strspn(e.host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:") != hl || !e.port)
                 continue;               /* a host name from the network is only ever a host name */
             A.ts = realloc(A.ts, sizeof(Listed) * (A.nts + 1));
@@ -1978,7 +1987,8 @@ static void got_accounts(const Msg *m)
             A.ac = realloc(A.ac, sizeof(Acct) * (A.nac + 1));
             memset(&A.ac[A.nac], 0, sizeof(Acct));
             A.ac[A.nac].perms = rd32(d);
-            memcpy(A.ac[A.nac++].name, d + 4, l - 4);
+            memcpy(A.ac[A.nac].name, d + 4, l - 4);
+            text_clean(A.ac[A.nac++].name, 0);
         }
     if (!A.awin)
         return;
@@ -2315,6 +2325,7 @@ static void parse_user(const uint8_t *d, size_t l, User *u)
     u->perms = rd32(d + 6);
     size_t n = l - 10 < sizeof u->nick - 1 ? l - 10 : sizeof u->nick - 1;
     memcpy(u->nick, d + 10, n);
+    text_clean(u->nick, 0);
 }
 
 static void got_users(const Msg *m)
@@ -2352,6 +2363,11 @@ static void got_files(const Msg *m, const char *path)
         /* Never trust a name from the network as a path: no separators, no dot names. */
         if (strchr(f.name, '/') || f.name[0] == '.' || strlen(f.name) != l - 17)
             continue;
+        char shown[256];
+        memcpy(shown, f.name, sizeof shown);
+        text_clean(shown, 0);
+        if (strcmp(shown, f.name))
+            continue;                   /* not valid text: not a name we will create on disk */
         A.f = realloc(A.f, sizeof(File) * (A.nf + 1));
         A.f[A.nf++] = f;
         WMAddListItem(A.files, f.name);
@@ -2383,6 +2399,8 @@ static void got_news(const Msg *m)
         memcpy(p->author, d + 18, al < sizeof p->author - 1 ? al : sizeof p->author - 1);
         size_t sl = l - 18 - al;
         memcpy(p->subject, d + 18 + al, sl < sizeof p->subject - 1 ? sl : sizeof p->subject - 1);
+        text_clean(p->author, 0);
+        text_clean(p->subject, 0);
     }
     /* a reply whose parent is missing is shown as a thread of its own */
     for (int i = 0; i < n; i++) {
@@ -2416,6 +2434,8 @@ static void got_news(const Msg *m)
 static void got_post(const Msg *m)
 {
     char *author = msg_dup_str(m, F_AUTHOR), *subject = msg_dup_str(m, F_SUBJECT), *body = msg_dup_str(m, F_BODY);
+    text_clean(author, 0);
+    text_clean(subject, 0);
     uint64_t when = 0;
     char head[200], date[64];
     msg_get_u64(m, F_TIME, &when);
@@ -2537,6 +2557,8 @@ static void on_frame(const Msg *m, void *ud)
     switch (m->type) {
     case E_CHAT: {
         char *nick = msg_dup_str(m, F_NICK), *text = msg_dup_str(m, F_TEXT);
+        text_clean(nick, 0);
+        text_clean(text, 0);
         uint64_t when = 0;
         msg_get_u64(m, F_TIME, &when);
         uint32_t rid = 0;
@@ -2564,6 +2586,7 @@ static void on_frame(const Msg *m, void *ud)
     }
     case E_PM: {
         char *nick = msg_dup_str(m, F_NICK), *text = msg_dup_str(m, F_TEXT);
+        text_clean(nick, 0);
         uint64_t when = 0;
         msg_get_u64(m, F_TIME, &when);
         PM *p = pm_open(uid, nick, 0);
@@ -2589,6 +2612,8 @@ static void on_frame(const Msg *m, void *ud)
                     chat_note("%s is now known as %s", old->nick, u.nick);
                 user_release(old);          /* their picture may have changed */
                 *old = u;
+                if (u.id == A.myid)
+                    snprintf(A.nick, sizeof A.nick, "%s", u.nick);
             } else {
                 A.u = realloc(A.u, sizeof(User) * (A.nu + 1));
                 A.u[A.nu++] = u;
@@ -2709,6 +2734,13 @@ static void disconnect(const char *why)
             free(A.pend[i].b);
             A.pend[i].txn = 0;
         }
+    /* User numbers mean nothing on the next connection, so an open message
+     * window must not quietly start talking to whoever gets that number. */
+    for (PM *p = A.pms; p; p = p->next)
+        if (p->uid) {
+            p->uid = 0;
+            text_note(p->text, "Disconnected. This conversation has ended.");
+        }
     while (A.rooms)
         room_destroy(A.rooms);
     rooms_close(NULL, NULL);
@@ -2775,32 +2807,12 @@ static int check_fingerprint(const char *host, int port, const uint8_t *fp)
 
 static int do_connect(const char *host, int port, const char *login, const char *pass, const char *nick)
 {
-    char err[300];
     WMWindow *owner = A.cwin ? A.cwin : A.win;
     disconnect(NULL);
     WMSetLabelText(A.status, "Connecting...");
     XFlush(A.dpy);
-    Conn *c = conn_open(host, port, err, sizeof err);
+    Conn *c = open_trusted(host, port, owner);
     if (!c) {
-        WMRunAlertPanel(A.scr, owner, "Could not connect", err, "OK", NULL, NULL);
-        update_status();
-        return 0;
-    }
-    int trust = check_fingerprint(host, port, conn_fingerprint(c));
-    if (trust == 2) {
-        /* The server stops waiting for a login while the user reads the
-         * fingerprint panel, so start over on a fresh connection. */
-        conn_close(c);
-        c = conn_open(host, port, err, sizeof err);
-        if (!c) {
-            WMRunAlertPanel(A.scr, owner, "Could not connect", err, "OK", NULL, NULL);
-            update_status();
-            return 0;
-        }
-        trust = check_fingerprint(host, port, conn_fingerprint(c)) == 1;
-    }
-    if (!trust) {
-        conn_close(c);
         update_status();
         return 0;
     }
@@ -2826,12 +2838,17 @@ static int do_connect(const char *host, int port, const char *login, const char 
         update_status();
         return 0;
     }
-    char *name = msg_dup_str(&m, F_SERVER_NAME), *motd = msg_dup_str(&m, F_MOTD);
+    char *name = msg_dup_str(&m, F_SERVER_NAME), *motd = msg_dup_str(&m, F_MOTD), *mynick = msg_dup_str(&m, F_NICK);
+    text_clean(name, 0);
+    text_clean(motd, 0);
+    text_clean(mynick, 0);
     msg_get_u32(&m, F_USER_ID, &A.myid);
     msg_get_u32(&m, F_PERMS, &A.perms);
     snprintf(A.server, sizeof A.server, "%s", *name ? name : host);
     snprintf(A.host, sizeof A.host, "%s", host);
-    snprintf(A.nick, sizeof A.nick, "%s", *nick ? nick : (*login ? login : "guest"));
+    /* the server has the last word on the nickname (it keeps them unique) */
+    snprintf(A.nick, sizeof A.nick, "%s", *mynick ? mynick : *nick ? nick : (*login ? login : "guest"));
+    free(mynick);
     A.port = port;
     A.conn = c;
     A.txn = 1;
@@ -3427,6 +3444,17 @@ static void auto_connect(void *data)
     reap();
 }
 
+/* Xlib's default reaction to any protocol error is to end the program,
+ * which would drop the connection and every transfer. Most such errors are
+ * harmless races (a window that went away), so note them and carry on. */
+static int x_error(Display *d, XErrorEvent *e)
+{
+    char text[128];
+    XGetErrorText(d, e->error_code, text, sizeof text);
+    fprintf(stderr, "kodiak: X error ignored: %s (request %d)\n", text, e->request_code);
+    return 0;
+}
+
 static void usage(void)
 {
     puts("Kodiak " KODIAK_VERSION " - chat, files and news client for Window Maker\n\n"
@@ -3476,6 +3504,7 @@ int main(int argc, char **argv)
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
+    XSetErrorHandler(x_error);
     A.scr = WMCreateScreen(A.dpy, DefaultScreen(A.dpy));
     A.ud = WMGetStandardUserDefaults();
     A.font = WMSystemFontOfSize(A.scr, 12);

@@ -3,3 +3,4 @@ client/kodiak
 client/*.o
 dockapp/wmkodiak
 tests/ktest
+tests/kfuzz

@@ -104,6 +104,37 @@ const uint8_t *msg_get(const Msg *m, uint16_t id, size_t *len)
     return NULL;
 }
 
+/* Text from the network is made safe to draw: bytes that are not valid
+ * UTF-8 become '?', and so do control characters (newline and tab stay
+ * when `multiline` is set; otherwise they become spaces). */
+void text_clean(char *s, int multiline)
+{
+    unsigned char *p = (unsigned char *)s;
+    while (*p) {
+        int n = *p < 0x80 ? 1 : (*p & 0xE0) == 0xC0 ? 2 : (*p & 0xF0) == 0xE0 ? 3 : (*p & 0xF8) == 0xF0 ? 4 : 0;
+        int ok = n > 0;
+        for (int i = 1; ok && i < n; i++)
+            ok = (p[i] & 0xC0) == 0x80;
+        if (ok && n == 2)
+            ok = *p >= 0xC2;                                    /* no overlong forms */
+        if (ok && n == 3)
+            ok = !(*p == 0xE0 && p[1] < 0xA0) && !(*p == 0xED && p[1] >= 0xA0);   /* nor surrogates */
+        if (ok && n == 4)
+            ok = !(*p == 0xF0 && p[1] < 0x90) && (*p < 0xF4 || (*p == 0xF4 && p[1] < 0x90));
+        if (!ok) {
+            *p++ = '?';
+            continue;
+        }
+        if (n == 1 && (*p < 0x20 || *p == 0x7F)) {
+            if (*p == '\n' || *p == '\t')
+                *p = multiline ? *p : ' ';
+            else
+                *p = '?';
+        }
+        p += n;
+    }
+}
+
 char *msg_dup_str(const Msg *m, uint16_t id)
 {
     size_t l = 0;
@@ -119,6 +150,7 @@ char *msg_dup_str(const Msg *m, uint16_t id)
     for (size_t i = 0; i < l; i++)      /* an embedded NUL would truncate the string silently */
         if (!s[i])
             s[i] = ' ';
+    text_clean(s, 1);
     return s;
 }
 
@@ -212,16 +244,22 @@ Conn *conn_open(const char *host, int port, char *err, size_t errlen)
     if (fd < 0)
         return NULL;
     Conn *c = calloc(1, sizeof *c);
+    if (!c)
+        abort();
     c->fd = fd;
     c->ctx = SSL_CTX_new(TLS_client_method());
+    if (!c->ctx) {
+        snprintf(err, errlen, "Could not start the encryption library.");
+        conn_close(c);
+        return NULL;
+    }
     /* TLS 1.3 only. The certificate chain is not checked: servers are
      * self-signed and the caller pins the certificate fingerprint instead. */
     SSL_CTX_set_min_proto_version(c->ctx, TLS1_3_VERSION);
     SSL_CTX_set_verify(c->ctx, SSL_VERIFY_NONE, NULL);
     SSL_CTX_set_mode(c->ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_AUTO_RETRY);
     c->ssl = SSL_new(c->ctx);
-    SSL_set_fd(c->ssl, fd);
-    if (SSL_connect(c->ssl) != 1) {
+    if (!c->ssl || SSL_set_fd(c->ssl, fd) != 1 || SSL_connect(c->ssl) != 1) {
         snprintf(err, errlen, "%s did not answer as a Kodiak server (secure handshake failed).", host);
         conn_close(c);
         return NULL;
@@ -379,20 +417,26 @@ static void xfer_fail(Xfer *x, const char *why)
     x->state = x->cancel ? XF_CANCEL : XF_FAIL;
 }
 
+#define FAIL(why) do { snprintf(x->err, sizeof x->err, "%s", (why)); final = x->cancel ? XF_CANCEL : XF_FAIL; } while (0)
+
 static void *xfer_thread(void *arg)
 {
     Xfer *x = arg;
+    /* The UI may free a transfer as soon as it sees a final state, so the
+     * state is written exactly once, as the last thing this thread does
+     * with the structure. */
+    int final = XF_FAIL, nfd = x->notify_fd;
     char err[200] = "", part[4200];
     Buf b = { 0 }, store = { 0 };
     Msg m;
     int fd = -1;
     Conn *c = conn_open(x->host, x->port, err, sizeof err);
     if (!c) {
-        xfer_fail(x, err);
+        FAIL(err);
         goto out;
     }
     if (memcmp(c->fp, x->fp, 32)) {
-        xfer_fail(x, "The server's identity changed; transfer refused.");
+        FAIL("The server's identity changed; transfer refused.");
         goto out;
     }
     set_timeouts(c->fd, 120);
@@ -400,16 +444,18 @@ static void *xfer_thread(void *arg)
     msg_put(&b, F_TOKEN, x->token, 16);
     msg_end(&b);
     if (conn_send(c, &b) || conn_read_frame(c, &store, &m)) {
-        xfer_fail(x, "Connection lost.");
+        FAIL("Connection lost.");
         goto out;
     }
     if (m.type != (T_XFER | T_OK)) {
         char *t = msg_dup_str(&m, F_TEXT);
-        xfer_fail(x, *t ? t : "The server refused the transfer.");
+        FAIL(*t ? t : "The server refused the transfer.");
         free(t);
         goto out;
     }
     uint8_t *buf = malloc(65536);
+    if (!buf)
+        abort();
     uint64_t pos = x->offset;
     if (!x->upload) {
         snprintf(part, sizeof part, "%s.part", x->local);
@@ -417,7 +463,7 @@ static void *xfer_thread(void *arg)
         fd = open(part, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
         if (fd < 0 || ftruncate(fd, (off_t)pos) || lseek(fd, (off_t)pos, SEEK_SET) < 0) {
             snprintf(err, sizeof err, "Cannot write the file: %s", strerror(errno));
-            xfer_fail(x, err);
+            FAIL(err);
             free(buf);
             goto out;
         }
@@ -437,16 +483,16 @@ static void *xfer_thread(void *arg)
         fd = -1;
         if (pos == x->size) {
             if (rename(part, x->local))
-                xfer_fail(x, "Could not move the finished file into place.");
+                FAIL("Could not move the finished file into place.");
             else
-                x->state = XF_DONE;
+                final = XF_DONE;
         } else
-            xfer_fail(x, *err ? err : "Interrupted. Download it again to resume.");
+            FAIL(*err ? err : "Interrupted. Download it again to resume.");
     } else {
         fd = open(x->local, O_RDONLY | O_CLOEXEC);
         if (fd < 0 || lseek(fd, (off_t)pos, SEEK_SET) < 0) {
             snprintf(err, sizeof err, "Cannot read the file: %s", strerror(errno));
-            xfer_fail(x, err);
+            FAIL(err);
             free(buf);
             goto out;
         }
@@ -462,15 +508,15 @@ static void *xfer_thread(void *arg)
             x->done = pos;
         }
         if (bad || x->cancel || pos < x->size)
-            xfer_fail(x, "Interrupted. Upload it again to resume.");
+            FAIL("Interrupted. Upload it again to resume.");
         else if (conn_read_frame(c, &store, &m))
-            xfer_fail(x, "Connection lost before the server confirmed the upload.");
+            FAIL("Connection lost before the server confirmed the upload.");
         else if (m.type != (T_XFER | T_OK)) {
             char *t = msg_dup_str(&m, F_TEXT);
-            xfer_fail(x, *t ? t : "The server rejected the upload.");
+            FAIL(*t ? t : "The server rejected the upload.");
             free(t);
         } else
-            x->state = XF_DONE;
+            final = XF_DONE;
     }
     free(buf);
 out:
@@ -479,7 +525,8 @@ out:
     conn_close(c);
     buf_free(&b);
     buf_free(&store);
-    if (write(x->notify_fd, "x", 1) < 0) { /* the UI also polls */ }
+    x->state = final;
+    if (write(nfd, "x", 1) < 0) { /* the UI also polls */ }
     return NULL;
 }
 

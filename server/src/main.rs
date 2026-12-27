@@ -136,9 +136,11 @@ struct Inner {
     news: Vec<Post>,
     next_post: u32,
     xfers: HashMap<[u8; 16], Xfer>,
+    uploading: std::collections::HashSet<PathBuf>,
     rooms: HashMap<u32, Room>,
     next_room: u32,
-    fails: HashMap<IpAddr, (u32, Instant)>,
+    /// Recent failed logins, per address and account name.
+    fails: HashMap<(IpAddr, String), (u32, Instant)>,
 }
 
 struct State {
@@ -327,7 +329,7 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
     let blocked = {
         let mut g = st.inner.lock().unwrap();
         g.fails.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(300));
-        g.fails.get(&addr.ip()).map(|f| f.0 >= 5).unwrap_or(false)
+        g.fails.get(&(addr.ip(), login.clone())).map(|f| f.0 >= 5).unwrap_or(false)
     };
     if blocked {
         let _ = send_now(&mut tls, error(txn, ERR_AUTH, "Too many failed logins. Try again in a few minutes.")).await;
@@ -349,7 +351,10 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
     let Some(perms) = perms else {
         {
             let mut g = st.inner.lock().unwrap();
-            let e = g.fails.entry(addr.ip()).or_insert((0, Instant::now()));
+            if g.fails.len() > 10000 {
+                g.fails.clear(); // someone is spraying names; do not let the table grow without bound
+            }
+            let e = g.fails.entry((addr.ip(), login.clone())).or_insert((0, Instant::now()));
             e.0 += 1;
             e.1 = Instant::now();
         }
@@ -358,6 +363,9 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
         return;
     };
 
+    // Getting the password right wipes the slate for that account, so one
+    // typo does not count against the next few logins.
+    st.inner.lock().unwrap().fails.remove(&(addr.ip(), login.clone()));
     let mut nick = clean_line(first.get_str(F_NICK).unwrap_or(""), 32);
     if nick.is_empty() {
         nick = if login.is_empty() { "guest".into() } else { login.clone() };
@@ -378,6 +386,7 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
         } else {
             g.next_id += 1;
             let id = g.next_id;
+            nick = unique_nick(&g, id, &login, nick);
             let s = Session { nick: nick.clone(), icon, avatar: avatar.clone(), perms, tx: tx.clone(), kick: kick.clone() };
             let ev = Msg::new(E_USER_JOIN, 0).bytes(F_USER, user_blob(id, &s));
             State::broadcast(&g, &ev, None, 0);
@@ -396,7 +405,8 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
         .str(F_SERVER_NAME, &st.cfg.name)
         .str(F_MOTD, &st.cfg.motd)
         .u32(F_USER_ID, id)
-        .u32(F_PERMS, perms);
+        .u32(F_PERMS, perms)
+        .str(F_NICK, &nick);
     let _ = tx.try_send(Arc::new(hello.encode()));
 
     let (mut rd, mut wr) = tokio::io::split(tls);
@@ -454,6 +464,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 return bad("A nickname cannot be empty.");
             }
             let mut g = st.inner.lock().unwrap();
+            let nick = unique_nick(&g, id, login, nick);
             if let Some(s) = g.users.get_mut(&id) {
                 s.nick = nick;
                 match m.get_u16(F_ICON) {
@@ -799,6 +810,18 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             if path == st.root {
                 return bad("The shared folder itself cannot be deleted.");
             }
+            if path.is_dir() {
+                // Abandoned partial uploads are hidden from listings; do not
+                // let them make a folder that looks empty undeletable.
+                if let Ok(rd) = std::fs::read_dir(&path) {
+                    let names: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+                    if !names.is_empty() && names.iter().all(|p| is_part_file(p)) {
+                        for p in names {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                }
+            }
             let r = if path.is_dir() { std::fs::remove_dir(&path) } else { std::fs::remove_file(&path) };
             r.map_err(|e| {
                 if e.kind() == io::ErrorKind::DirectoryNotEmpty {
@@ -919,6 +942,45 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
     }
 }
 
+/// Nobody may wear someone else's name: a nickname already used by another
+/// connected user, or equal to an account name that is not the wearer's
+/// own, gets the user's number appended.
+fn unique_nick(g: &Inner, id: u32, login: &str, nick: String) -> String {
+    let low = nick.to_lowercase();
+    let taken = g.users.iter().any(|(uid, s)| *uid != id && s.nick.to_lowercase() == low)
+        || (low != login && (low == "guest" && !login.is_empty() || g.accounts.contains_key(&low)));
+    if taken {
+        let short: String = nick.chars().take(26).collect();
+        format!("{short}-{id}")
+    } else {
+        nick
+    }
+}
+
+fn is_part_file(p: &Path) -> bool {
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name.starts_with('.') && name.ends_with(".part") && p.symlink_metadata().map(|m| m.is_file()).unwrap_or(false)
+}
+
+/// Partial uploads nobody came back for within a week are removed at startup.
+fn sweep_parts(dir: &Path, depth: u32) -> u32 {
+    let mut removed = 0;
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(md) = p.symlink_metadata() else { continue };
+        if md.is_dir() && depth < 32 {
+            removed += sweep_parts(&p, depth + 1);
+        } else if is_part_file(&p) {
+            let old = md.modified().ok().and_then(|t| t.elapsed().ok()).map(|a| a > Duration::from_secs(7 * 86400)).unwrap_or(false);
+            if old && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 fn valid_login(n: &str) -> bool {
     !(n == "guest" || n.is_empty() || n.len() > 32 || n.chars().any(|c| c.is_control() || c.is_whitespace()))
 }
@@ -963,6 +1025,18 @@ async fn transfer(mut tls: Tls, st: Arc<State>, first: Msg) -> Res<()> {
             let _ = tls.shutdown().await;
         }
         XferKind::Upload { final_path } => {
+            // Two uploads writing the same partial file would corrupt it.
+            if !st.inner.lock().unwrap().uploading.insert(x.path.clone()) {
+                send_now(&mut tls, error(first.txn, ERR_EXISTS, "That file is already being uploaded.")).await?;
+                return Ok(());
+            }
+            struct Busy(Arc<State>, PathBuf);
+            impl Drop for Busy {
+                fn drop(&mut self) {
+                    self.0.inner.lock().unwrap().uploading.remove(&self.1);
+                }
+            }
+            let _busy = Busy(st.clone(), x.path.clone());
             // 0644: uploads are never given an execute bit, and nothing on
             // the server ever opens them except to send the bytes back.
             let mut f = tokio::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o644).open(&x.path).await?;
@@ -1129,6 +1203,10 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
     let inner = Inner { next_post: news.iter().map(|p| p.id).max().unwrap_or(0), news, accounts, ..Default::default() };
     let st = Arc::new(State { root: dir.join("files").canonicalize()?, dir, cfg: cfg.clone(), inner: Mutex::new(inner) });
 
+    let swept = sweep_parts(&st.root, 0);
+    if swept > 0 {
+        println!("kodiakd: removed {swept} abandoned partial upload(s)");
+    }
     let listener = TcpListener::bind((cfg.bind.as_str(), cfg.port)).await?;
     println!("kodiakd: \"{}\" listening on {}:{}", cfg.name, cfg.bind, cfg.port);
     println!("kodiakd: sharing {}", st.root.display());

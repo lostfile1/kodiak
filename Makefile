@@ -19,6 +19,12 @@ test:
 	$(CC) -O2 -Wall tests/ktest.c client/knet.c -o tests/ktest -lssl -lcrypto -lpthread
 	./tests/ktest 127.0.0.1 10700
 
+# hammers a server with random and malformed requests; use a scratch
+# server, because it logs in as admin and may create or delete things
+fuzz:
+	$(CC) -O2 -Wall tests/kfuzz.c client/knet.c -o tests/kfuzz -lssl -lcrypto -lpthread
+	./tests/kfuzz 127.0.0.1 10700
+
 install: all
 	install -Dm755 server/target/release/kodiakd $(DESTDIR)$(PREFIX)/bin/kodiakd
 	$(MAKE) -C client install PREFIX=$(PREFIX) DESTDIR=$(DESTDIR)
@@ -28,6 +34,6 @@ clean:
 	cd server && cargo clean
 	$(MAKE) -C client clean
 	$(MAKE) -C dockapp clean
-	rm -f tests/ktest
+	rm -f tests/ktest tests/kfuzz
 
-.PHONY: all server client dockapp test install clean
+.PHONY: all server client dockapp test fuzz install clean

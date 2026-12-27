@@ -132,7 +132,13 @@ See `extras/window-maker-menu.txt` for root menu entries and docking tips.
 * Uploaded and downloaded files never get an execute bit, and neither side
   ever opens, previews or runs a transferred file.
 * Transfers need a random single-use ticket that expires after 60 seconds.
-* Repeated failed logins from one address are locked out for a few minutes.
+* Five wrong passwords for an account from one address lock that pairing
+  out for a few minutes; a correct login clears the count.
+* Nicknames are unique: nobody can appear under a name someone else is
+  using, or under an account name that is not theirs.
+* Text from the network is checked before it is drawn, and names from the
+  network are never trusted as paths.
+* Partial uploads nobody resumes are removed after a week.
 
 It has not had an outside security review. Treat it as something for you and
 people you know, not as a hardened public service.
@@ -143,10 +149,14 @@ With a server running locally and an `admin` account:
 
     KTEST_PASSWORD=... make test
 
-runs 60 checks (run it with nobody else connected) covering
+runs 62 checks (run it with nobody else connected) covering
 login, chat, rooms, private messages, permissions, upload, resumed download,
 path escapes, forged tickets, news, account management and kicking. Give a
 tracker port as a third argument to `tests/ktest` to check the tracker too.
+
+`make fuzz` throws tens of thousands of random and malformed requests at a
+server and checks that it is still answering afterwards. Point it at a
+scratch server only: it logs in as `admin` and may create or delete things.
 
 ## Not there yet
 

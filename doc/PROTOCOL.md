@@ -34,7 +34,7 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 
 | Type | Name | Fields | Reply fields |
 |---|---|---|---|
-| 0x01 | LOGIN | VERSION, LOGIN, PASSWORD, NICK, ICON, AVATAR (optional) | VERSION, SERVER_NAME, MOTD, USER_ID, PERMS |
+| 0x01 | LOGIN | VERSION, LOGIN, PASSWORD, NICK, ICON, AVATAR (optional) | VERSION, SERVER_NAME, MOTD, USER_ID, PERMS, NICK (as granted; the server keeps nicknames unique) |
 | 0x02 | SET_NICK | NICK, ICON | |
 | 0x03 | USER_LIST | | USER (repeated) |
 | 0x04 | SET_AVATAR | AVATAR (empty to remove) | |

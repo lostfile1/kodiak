@@ -58,7 +58,8 @@ void msg_end(Buf *b);
 typedef struct { uint16_t type; uint32_t txn; const uint8_t *body; size_t len; } Msg;
 int msg_next(const Msg *m, size_t *pos, uint16_t *id, const uint8_t **data, size_t *len);
 const uint8_t *msg_get(const Msg *m, uint16_t id, size_t *len);
-char *msg_dup_str(const Msg *m, uint16_t id);          /* malloc'd, "" if absent */
+char *msg_dup_str(const Msg *m, uint16_t id);          /* malloc'd, "" if absent, cleaned as multi-line text */
+void text_clean(char *s, int multiline);               /* make network text safe to draw */
 int msg_get_u32(const Msg *m, uint16_t id, uint32_t *out);
 int msg_get_u64(const Msg *m, uint16_t id, uint64_t *out);
 uint16_t rd16(const uint8_t *p);
