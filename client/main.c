@@ -2263,7 +2263,8 @@ static void got_history(const Msg *m)
         text_clean(text, 0);
         if (!lines++ && !rid)
             text_note(t, "Earlier:");
-        chat_line(t, nick, text, d[8] == 1, 0, rd64(d));
+        if (!is_ignored(nick))                  /* earlier chat is filtered like live chat */
+            chat_line(t, nick, text, d[8] == 1, 0, rd64(d));
         free(text);
     }
     if (r) {

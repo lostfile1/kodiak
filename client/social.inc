@@ -997,7 +997,7 @@ static void settings_select(WMWidget *w, void *d)
     Setting *s = &A.sets[row];
     int lines = !strcmp(s->kind, "lines");
     if (!strcmp(s->kind, "yesno"))
-        snprintf(hint, sizeof hint, "%s  (yes or no)", s->help);
+        snprintf(hint, sizeof hint, "%s  (yes or no; double-click the line to switch)", s->help);
     else if (strchr(s->kind, '|'))
         snprintf(hint, sizeof hint, "%s  (one of: %s)", s->help, s->kind);
     else
@@ -1067,6 +1067,19 @@ static void settings_set(WMWidget *w, void *d)
         wfree(v);
 }
 
+/* Double-click on a yes-or-no setting flips it. */
+static void settings_flip(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    int row = WMGetListSelectedItemRow(A.setlist);
+    if (row < 0 || row >= A.nsets || strcmp(A.sets[row].kind, "yesno") || !need_conn())
+        return;
+    begin(T_CONFIG_SET);
+    msg_str(&rq, F_NAME, A.sets[row].key);
+    msg_str(&rq, F_TEXT, !strcmp(A.sets[row].value, "yes") ? "no" : "yes");
+    submit(K_CONFIGSET, NULL, NULL, 0);
+}
+
 static void show_settings(WMWidget *w, void *d)
 {
     (void)w; (void)d;
@@ -1087,6 +1100,7 @@ static void show_settings(WMWidget *w, void *d)
     A.setlist = WMCreateList(A.setwin);
     place(A.setlist, 10, 10, 540, 200);
     WMSetListAction(A.setlist, settings_select, NULL);
+    WMSetListDoubleAction(A.setlist, settings_flip, NULL);
     A.sethelp = label(A.setwin, "", 10, 218, 540, NULL);
     WMResizeWidget(A.sethelp, 540, 30);
     A.setfield = WMCreateTextField(A.setwin);

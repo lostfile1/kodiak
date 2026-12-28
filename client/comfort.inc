@@ -280,8 +280,11 @@ static void got_user_info(const Msg *m)
         snprintf(line, sizeof line, "Account: %s    Address: %s", *login ? login : "(none)", host);
         WMSetLabelTextColor(label(A.iwin, line, 12, 94, 356, A.small), A.dark);
     }
-    place(button(A.iwin, "Message", info_message), 12, 138, 100, 26);
-    place(button(A.iwin, is_ignored(nick) ? "Stop Ignoring" : "Ignore", info_ignore), 118, 138, 120, 26);
+    WMButton *bm = button(A.iwin, "Message", info_message), *bi = button(A.iwin, is_ignored(nick) ? "Stop Ignoring" : "Ignore", info_ignore);
+    place(bm, 12, 138, 100, 26);
+    place(bi, 118, 138, 120, 26);
+    WMSetButtonEnabled(bm, A.info_uid != A.myid);       /* nothing to send or hide from yourself */
+    WMSetButtonEnabled(bi, A.info_uid != A.myid);
     place(button(A.iwin, "Close", info_close), 282, 138, 86, 26);
     show_window(A.iwin);
     free(nick);
