@@ -28,13 +28,14 @@
 #include "knet.h"
 #include "voice.h"
 
-#define KODIAK_VERSION "0.4.0"
+#define KODIAK_VERSION "0.5.0"
 #define PENDING_MAX 4096        /* requests that can be waiting for an answer at once */
 
 enum { TAB_CHAT, TAB_FILES, TAB_NEWS, TAB_XFERS };
 enum { K_NONE, K_USERS, K_FILES, K_DL, K_UL, K_RELOAD_FILES, K_NEWS, K_NEWSGET,
        K_WALK, K_ROOMS, K_ROOMJOIN, K_ROOMCREATE, K_ACCTS, K_RELOAD_ACCTS, K_AVATAR,
-       K_QUIET, K_SAY, K_SEARCH, K_INFO, K_HISTORY, K_MEMBERS, K_BANS, K_LOG };
+       K_QUIET, K_SAY, K_SEARCH, K_INFO, K_HISTORY, K_MEMBERS, K_BANS, K_LOG,
+       K_ASSETS, K_ASSET, K_MUSICGO };
 
 typedef struct {
     uint32_t id, perms;
@@ -54,8 +55,10 @@ typedef struct Room {
     WMText *text;
     WMList *list;
     WMTextField *in;
-    WMButton *talk;
+    WMButton *talk, *bmusic;
     char topic[124];
+    char music[128];            /* what is being played into the room, if anything */
+    uint32_t dj;
     uint32_t *m;
     int nm;
     struct Room *next;
@@ -64,6 +67,9 @@ typedef struct { uint32_t id, count; int locked; char name[64]; } RoomInfo;
 typedef struct { char remote[1300], local[2048]; int depth; } Walk;
 typedef struct { char host[256]; int port; uint32_t users; char name[64], desc[204]; } Listed;
 typedef struct { uint32_t perms; char name[40]; } Acct;
+typedef struct { char name[28]; WMPixmap *pix, *icon; int asked, failed; } Emoji;
+typedef struct { char name[28]; int16_t *pcm; size_t n; int asked; } Snd;
+typedef struct { char path[4096], title[128]; } Track;
 typedef struct PM { uint32_t uid; char nick[100]; WMWindow *win; WMText *text; WMTextField *in; struct PM *next; } PM;
 
 static struct {
@@ -135,6 +141,23 @@ static struct {
     Acct *mem; int nmem;
     struct { uint64_t when; char line[420]; } *bans; int nbans;
 
+    /* the server's emoji and sounds */
+    Emoji *emo; int nemo;
+    Snd *snd; int nsnd;
+    int asset_pending, hist_asked;
+    WMWindow *ewin;
+    WMList *elist, *slist;
+
+    /* music played into a room */
+    WMWindow *muswin;
+    WMList *muslist;
+    WMLabel *musroom, *musnow;
+    WMButton *musmute;
+    Track *mq; int nmq;                 /* up next */
+    char (*mwait)[2048]; int nmwait;    /* server files being fetched to play */
+    uint32_t music_room;
+    char music_title[128];
+
     /* profile window */
     WMWindow *pwin;
     WMTextField *pnick;
@@ -187,6 +210,7 @@ static WMButton *button(WMWidget *parent, const char *text, WMAction *act);
 static int check_fingerprint(const char *host, int port, const uint8_t *fp);
 static void pump_queue(void);
 static void fetch_avatars(void);
+static int load_picture(const char *path, uint8_t out[AVATAR_BYTES], char *msg, size_t msglen);
 static void walk_next(void);
 static void fill_xfers(void);
 static void got_files(const Msg *m, const char *path, const char *query);
@@ -195,6 +219,20 @@ static void room_fill(Room *r);
 static void accounts_reload(void);
 static void place(WMWidget *w, int x, int y, int wd, int ht);
 static void show_info(void);
+static Room *find_room(uint32_t id);
+static void text_rich(WMText *t, WMFont *f, WMColor *c, const char *text);
+static void play_named(const char *name);
+static void send_sound(const char *name, uint32_t room);
+static void show_music(WMWidget *w, void *d);
+static void music_room_gone(uint32_t id);
+static void music_fill(void);
+static void music_command(Room *r, const char *s);
+static void music_next(void);
+static void music_go(const char *path, const char *title);
+static void music_arrivals(void);
+static void queue_xfer(int upload, const char *remote, const char *local, const char *name, uint64_t size);
+static void queue_changed(void);
+static WMPixmap *avatar_pixmap(const uint8_t *rgba, int size);
 
 /* ------------------------------------------------------------ small helpers */
 
@@ -532,10 +570,27 @@ static void text_add(WMText *t, WMFont *f, WMColor *c, const char *s)
     WMAppendTextStream(t, s);
 }
 
+static int text_batch;          /* many lines are being added: scroll once, afterwards */
+
+/* Show the end of the text. WMScrollText() compares unsigned positions, so
+ * a step bigger than the scrollable distance flies past the end and leaves
+ * the view blank; and while the text is shorter than the window it reports
+ * "scrolled" for ever. So: a text that cannot go back up a pixel after going
+ * down one is a short one and needs nothing; otherwise go down a pixel at a
+ * time (exact for a line or two), then in steps known to be safe. */
 static void text_end(WMText *t)
 {
+    int i = 0;
+    if (text_batch)
+        return;
     WMThawText(t);
-    WMScrollText(t, 1 << 24);       /* clamps to the end of the text */
+    if (!WMScrollText(t, 1) || !WMScrollText(t, -1))
+        return;
+    while (i < 64 && WMScrollText(t, 1))
+        i++;
+    if (i == 64)
+        for (i = 0; i < 65536 && WMScrollText(t, 64); i++)
+            ;
 }
 
 /* Begin a new line with a timestamp. WMText only honours a newline that is
@@ -558,11 +613,11 @@ static void chat_line(WMText *t, const char *nick, const char *text, int emote, 
     if (emote) {
         snprintf(buf, sizeof buf, "* %s ", nick);
         text_add(t, A.bold, A.navy, buf);
-        text_add(t, A.font, A.navy, text);
+        text_rich(t, A.font, A.navy, text);
     } else {
         snprintf(buf, sizeof buf, "%s: ", nick);
         text_add(t, A.bold, mine ? A.dark : A.blue, buf);
-        text_add(t, A.font, A.black, text);
+        text_rich(t, A.font, A.black, text);
     }
     text_end(t);
 }
@@ -588,7 +643,10 @@ static void chat_note(const char *fmt, ...)
 static void send_chat(void)
 {
     char *s = field(A.input);
-    if (*s && need_conn()) {
+    if (!strncmp(s, "/sound ", 7) && s[7]) {
+        send_sound(s + 7, 0);
+        WMSetTextFieldText(A.input, "");
+    } else if (*s && need_conn()) {
         int emote = !strncmp(s, "/me ", 4);
         begin(T_CHAT_SEND);
         msg_str(&rq, F_TEXT, emote ? s + 4 : s);
@@ -1648,6 +1706,7 @@ static void xfer_event(int fd, int mask, void *data)
     if (done != seen_done && A.conn)
         reload_files(A.cwd);
     seen_done = done;
+    music_arrivals();
     pump_queue();
     WMRedisplayWidget(A.xlist);
     update_status();
@@ -1710,8 +1769,9 @@ static void room_layout(void *self, WMNotification *n)
     int w = WMWidgetWidth(r->win), h = WMWidgetHeight(r->win);
     place(r->text, 8, 8, w - 24 - 130, h - 48);
     place(r->list, w - 138, 8, 130, h - 48);
-    place(r->in, 8, h - 32, w - 16 - 70, 24);
-    place(r->talk, w - 68, h - 31, 62, 22);
+    place(r->in, 8, h - 32, w - 16 - 152, 24);
+    place(r->bmusic, w - 152, h - 33, 78, 26);
+    place(r->talk, w - 66, h - 31, 60, 22);
 }
 
 static void room_destroy(Room *r)
@@ -1727,6 +1787,7 @@ static void room_destroy(Room *r)
         voice_talk(0);
         A.talk_room = 0;
     }
+    music_room_gone(r->id);
     free(r->m);
     free(r);
 }
@@ -1750,7 +1811,13 @@ static void room_send(void *self, WMNotification *n)
     if ((long)WMGetNotificationClientData(n) != WMReturnTextMovement)
         return;
     char *s = field(r->in);
-    if (!strncmp(s, "/topic", 6) && (s[6] == ' ' || !s[6]) && need_conn()) {
+    if (!strncmp(s, "/sound ", 7) && s[7]) {
+        send_sound(s + 7, r->id);
+        WMSetTextFieldText(r->in, "");
+    } else if (!strncmp(s, "/play ", 6) || !strcmp(s, "/skip") || !strcmp(s, "/stop")) {
+        music_command(r, s);            /* the Music window, from the keyboard */
+        WMSetTextFieldText(r->in, "");
+    } else if (!strncmp(s, "/topic", 6) && (s[6] == ' ' || !s[6]) && need_conn()) {
         begin(T_ROOM_TOPIC);
         msg_u32(&rq, F_ROOM_ID, r->id);
         msg_str(&rq, F_TEXT, s[6] ? s + 7 : "");
@@ -1772,11 +1839,12 @@ static void room_send(void *self, WMNotification *n)
 
 static void room_title(Room *r)
 {
-    char title[260];
+    char title[420];
+    int n = snprintf(title, sizeof title, "Room - %s", r->name);
     if (r->topic[0])
-        snprintf(title, sizeof title, "Room - %s: %s", r->name, r->topic);
-    else
-        snprintf(title, sizeof title, "Room - %s", r->name);
+        n += snprintf(title + n, sizeof title - (size_t)n, ": %s", r->topic);
+    if (r->music[0])
+        snprintf(title + n, sizeof title - (size_t)n, "   [playing: %s]", r->music);
     WMSetWindowTitle(r->win, title);
 }
 
@@ -1807,14 +1875,15 @@ static void voice_ready(int fd, int mask, void *data)
     (void)mask; (void)data;
     static Buf vb;
     char drain[64];
-    uint8_t frame[400];
-    int n;
+    uint8_t frame[1300];
+    int n, kind = AUDIO_VOICE;
     if (read(fd, drain, sizeof drain) < 0) { /* nothing to drain */ }
-    while ((n = voice_next_frame(frame, sizeof frame)) > 0) {
-        if (!A.conn || !A.talk_room)
+    while ((n = voice_next_frame(frame, sizeof frame, &kind)) > 0) {
+        uint32_t room = kind == AUDIO_MUSIC ? A.music_room : A.talk_room;
+        if (!A.conn || !room)
             continue;
-        msg_begin(&vb, T_VOICE, 0);
-        msg_u32(&vb, F_ROOM_ID, A.talk_room);
+        msg_begin(&vb, kind == AUDIO_MUSIC ? T_MUSIC : T_VOICE, 0);
+        msg_u32(&vb, F_ROOM_ID, room);
         msg_put(&vb, F_AUDIO, frame, (size_t)n);
         msg_end(&vb);
         if (conn_send(A.conn, &vb)) {
@@ -1822,7 +1891,7 @@ static void voice_ready(int fd, int mask, void *data)
             snprintf(A.dead_why, sizeof A.dead_why, "The connection to the server was lost.");
             break;
         }
-        User *me = find_user(A.myid);
+        User *me = kind == AUDIO_VOICE ? find_user(A.myid) : NULL;
         if (me) {
             int started = now_s() - me->spoke > 0.6;
             me->spoke = A.last_voice = now_s();
@@ -1833,6 +1902,14 @@ static void voice_ready(int fd, int mask, void *data)
             }
         }
     }
+    /* a track came to its end (or could not be played): on to the next */
+    int done = music_take_finished();
+    if (done == 2)
+        alert("\"%s\" could not be played. It may not be an audio file ffmpeg understands.", A.music_title);
+    if (done)
+        music_next();
+    if (done == 2)
+        flush_alerts();
 }
 
 static Room *room_open(uint32_t id, const char *name)
@@ -1865,6 +1942,9 @@ static Room *room_open(uint32_t id, const char *name)
     WMSetButtonText(r->talk, "Talk");
     WMSetButtonAction(r->talk, room_talk, r);
     WMSetButtonEnabled(r->talk, voice_available());
+    r->bmusic = WMCreateCommandButton(r->win);
+    WMSetButtonText(r->bmusic, "Music...");
+    WMSetButtonAction(r->bmusic, show_music, r);
     WMSetViewNotifySizeChanges(WMWidgetView(r->win), True);
     WMAddNotificationObserver(room_layout, r, WMViewSizeDidChangeNotification, WMWidgetView(r->win));
     room_layout(r, NULL);
@@ -1902,7 +1982,13 @@ static void got_room_join(const Msg *m)
         Room *r = find_room(id);
         if (!r)
             r = room_open(id, name);
+        char *playing = msg_dup_str(m, F_SUBJECT);
+        text_clean(playing, 0);
         snprintf(r->topic, sizeof r->topic, "%s", topic);
+        snprintf(r->music, sizeof r->music, "%s", playing);
+        r->dj = 0;
+        msg_get_u32(m, F_PARENT_ID, &r->dj);
+        free(playing);
         room_title(r);
         r->nm = 0;
         while (msg_next(m, &pos, &fid, &d, &l))
@@ -1932,6 +2018,7 @@ static void got_history(const Msg *m)
     WMText *t = rid ? (r ? r->text : NULL) : A.chat;
     if (!t)
         return;
+    text_batch = 1;
     while (msg_next(m, &pos, &id, &d, &l)) {
         if (id != F_LINE || l < 11)
             continue;
@@ -1957,6 +2044,9 @@ static void got_history(const Msg *m)
         text_note(t, note);
     } else if (lines)
         text_note(t, "Now:");
+    text_batch = 0;
+    if (r || lines)
+        text_end(t);
 }
 
 static void rooms_refresh(void)
@@ -2490,7 +2580,6 @@ static void profile_pick(WMWidget *w, void *d)
 {
     (void)w; (void)d;
     char msg[300];
-    struct stat sb;
     WMOpenPanel *panel = WMGetOpenPanel(A.scr);
     WMSetFilePanelCanChooseDirectories(panel, False);
     WMSetFilePanelCanChooseFiles(panel, True);
@@ -2499,34 +2588,11 @@ static void profile_pick(WMWidget *w, void *d)
     char *path = WMGetFilePanelFileName(panel);
     if (!path)
         return;
-    RImage *img = NULL, *sq = NULL, *sm = NULL;
-    if (stat(path, &sb) || !S_ISREG(sb.st_mode) || sb.st_size > 64 * 1024 * 1024)
-        snprintf(msg, sizeof msg, "That is not a picture file Kodiak can use.");
-    else if (!(img = RLoadImage(WMScreenRContext(A.scr), path, 0)))
-        snprintf(msg, sizeof msg, "Could not read that picture: %s", RMessageForError(RErrorCode));
-    else {
-        int side = img->width < img->height ? img->width : img->height;
-        sq = RGetSubImage(img, (img->width - side) / 2, (img->height - side) / 2, side, side);
-        sm = sq ? RSmoothScaleImage(sq, AVATAR_SIZE, AVATAR_SIZE) : NULL;
-        if (!sm)
-            snprintf(msg, sizeof msg, "Could not scale that picture.");
-    }
-    if (sm) {
-        int step = sm->format == RRGBAFormat ? 4 : 3;
-        for (int i = 0; i < AVATAR_SIZE * AVATAR_SIZE; i++) {
-            memcpy(A.ed_pic + i * 4, sm->data + i * step, 3);
-            A.ed_pic[i * 4 + 3] = step == 4 ? sm->data[i * 4 + 3] : 255;
-        }
+    if (load_picture(path, A.ed_pic, msg, sizeof msg)) {
         A.ed_has = 1;
         profile_preview();
     } else
         WMRunAlertPanel(A.scr, A.pwin, "Profile", msg, "OK", NULL, NULL);
-    if (sm)
-        RReleaseImage(sm);
-    if (sq)
-        RReleaseImage(sq);
-    if (img)
-        RReleaseImage(img);
     wfree(path);
 }
 
@@ -3161,6 +3227,792 @@ static void show_log(WMWidget *w, void *d)
     log_reload(NULL, NULL);
 }
 
+/* ------------------------------------------------------------ the server's emoji and sounds */
+
+static Emoji *find_emoji(const char *name, size_t n)
+{
+    for (int i = 0; i < A.nemo; i++)
+        if (strlen(A.emo[i].name) == n && !strncmp(A.emo[i].name, name, n))
+            return &A.emo[i];
+    return NULL;
+}
+
+/* Chat text with :name: replaced by the server's emoji of that name. */
+static void text_rich(WMText *t, WMFont *f, WMColor *c, const char *text)
+{
+    const char *p = text, *start = text;
+    while ((p = strchr(p, ':'))) {
+        const char *q = strchr(p + 1, ':');
+        if (!q)
+            break;
+        Emoji *e = q - p - 1 >= 1 && q - p - 1 <= 24 ? find_emoji(p + 1, (size_t)(q - p - 1)) : NULL;
+        if (e && e->pix) {
+            if (p > start) {
+                char *seg = strndup(start, (size_t)(p - start));
+                text_add(t, f, c, seg);
+                free(seg);
+            }
+            WMAppendTextBlock(t, WMCreateTextBlockWithPixmap(t, e->pix, e->name, c, False, 0));
+            start = p = q + 1;
+        } else
+            p = q;                      /* this colon may open the next name */
+    }
+    if (*start)
+        text_add(t, f, c, start);
+}
+
+/* One of the server's sounds, if it has one by that name and sounds are on here. */
+static void play_named(const char *name)
+{
+    char *on = WMGetUDStringForKey(A.ud, "Sounds");
+    if (on && !strcasecmp(on, "NO"))
+        return;
+    for (int i = 0; i < A.nsnd; i++)
+        if (!strcmp(A.snd[i].name, name) && A.snd[i].pcm)
+            sound_play(A.snd[i].pcm, A.snd[i].n);
+}
+
+static void assets_fill(void)
+{
+    if (!A.ewin)
+        return;
+    WMClearList(A.elist);
+    for (int i = 0; i < A.nemo; i++)
+        WMAddListItem(A.elist, A.emo[i].name);
+    WMClearList(A.slist);
+    for (int i = 0; i < A.nsnd; i++)
+        WMAddListItem(A.slist, A.snd[i].name);
+}
+
+/* Ask for the earlier main chat, once per connection, when the emoji it
+ * may use have arrived (or straight away if the server has none). */
+static void ask_history(void)
+{
+    if (A.hist_asked || !A.conn)
+        return;
+    for (int i = 0; i < A.nemo; i++)
+        if (!A.emo[i].pix && !A.emo[i].failed)
+            return;
+    A.hist_asked = 1;
+    begin(T_CHAT_HISTORY);
+    msg_u32(&rq, F_ROOM_ID, 0);
+    submit(K_HISTORY, NULL, NULL, 0);
+}
+
+static void asset_failed(int kind, const char *name)
+{
+    Emoji *e = kind == KIND_EMOJI ? find_emoji(name, strlen(name)) : NULL;
+    if (e)
+        e->failed = 1;
+    A.asset_pending -= A.asset_pending > 0;
+    ask_history();
+}
+
+/* Fetch what we have only heard the name of, a few at a time. */
+static void assets_fetch(void)
+{
+    for (int i = 0; i < A.nemo && A.asset_pending < 4 && A.conn; i++)
+        if (!A.emo[i].pix && !A.emo[i].asked) {
+            begin(T_ASSET_GET);
+            msg_u8(&rq, F_KIND, KIND_EMOJI);
+            msg_str(&rq, F_NAME, A.emo[i].name);
+            submit(K_ASSET, A.emo[i].name, NULL, KIND_EMOJI);
+            A.emo[i].asked = 1;
+            A.asset_pending++;
+        }
+    for (int i = 0; i < A.nsnd && A.asset_pending < 4 && A.conn; i++)
+        if (!A.snd[i].pcm && !A.snd[i].asked) {
+            begin(T_ASSET_GET);
+            msg_u8(&rq, F_KIND, KIND_SOUND);
+            msg_str(&rq, F_NAME, A.snd[i].name);
+            submit(K_ASSET, A.snd[i].name, NULL, KIND_SOUND);
+            A.snd[i].asked = 1;
+            A.asset_pending++;
+        }
+    ask_history();
+}
+
+static int asset_name_ok(const char *n)
+{
+    size_t l = strlen(n);
+    if (!l || l > 24)
+        return 0;
+    for (; *n; n++)
+        if (!((*n >= 'a' && *n <= 'z') || (*n >= '0' && *n <= '9') || *n == '_'))
+            return 0;
+    return 1;
+}
+
+static void asset_forget(int kind, const char *name)
+{
+    if (kind == KIND_EMOJI) {
+        for (int i = 0; i < A.nemo; i++)
+            if (!strcmp(A.emo[i].name, name)) {
+                if (A.emo[i].pix)
+                    WMReleasePixmap(A.emo[i].pix);
+                if (A.emo[i].icon)
+                    WMReleasePixmap(A.emo[i].icon);
+                memmove(&A.emo[i], &A.emo[i + 1], sizeof(Emoji) * (size_t)(A.nemo - i - 1));
+                A.nemo--;
+                return;
+            }
+    } else
+        for (int i = 0; i < A.nsnd; i++)
+            if (!strcmp(A.snd[i].name, name)) {
+                free(A.snd[i].pcm);
+                memmove(&A.snd[i], &A.snd[i + 1], sizeof(Snd) * (size_t)(A.nsnd - i - 1));
+                A.nsnd--;
+                return;
+            }
+}
+
+/* The server has (or has a new version of) this one: note it for fetching. */
+static void asset_known(int kind, const char *name)
+{
+    if (!asset_name_ok(name) || (kind == KIND_EMOJI ? A.nemo >= 400 : A.nsnd >= 100))
+        return;
+    asset_forget(kind, name);
+    if (kind == KIND_EMOJI) {
+        A.emo = realloc(A.emo, sizeof(Emoji) * (size_t)(A.nemo + 1));
+        memset(&A.emo[A.nemo], 0, sizeof(Emoji));
+        snprintf(A.emo[A.nemo++].name, sizeof A.emo[0].name, "%s", name);
+    } else if (kind == KIND_SOUND) {
+        A.snd = realloc(A.snd, sizeof(Snd) * (size_t)(A.nsnd + 1));
+        memset(&A.snd[A.nsnd], 0, sizeof(Snd));
+        snprintf(A.snd[A.nsnd++].name, sizeof A.snd[0].name, "%s", name);
+    }
+}
+
+static void assets_clear(void)
+{
+    while (A.nemo)
+        asset_forget(KIND_EMOJI, A.emo[0].name);
+    while (A.nsnd)
+        asset_forget(KIND_SOUND, A.snd[0].name);
+    A.asset_pending = 0;
+    assets_fill();
+}
+
+static void got_assets(const Msg *m)
+{
+    size_t pos = 0, l;
+    uint16_t id;
+    const uint8_t *d;
+    assets_clear();
+    while (msg_next(m, &pos, &id, &d, &l))
+        if (id == F_ASSET && l > 9 && l - 9 <= 24) {
+            char name[28];
+            memcpy(name, d + 9, l - 9);
+            name[l - 9] = 0;
+            asset_known(d[0], name);
+        }
+    assets_fill();
+    assets_fetch();
+}
+
+static void got_asset(const Msg *m, int kind, const char *name)
+{
+    size_t l = 0;
+    const uint8_t *d = msg_get(m, F_DATA, &l);
+    A.asset_pending -= A.asset_pending > 0;
+    if (d && kind == KIND_EMOJI && l == AVATAR_BYTES) {
+        Emoji *e = find_emoji(name, strlen(name));
+        if (e && !e->pix) {
+            /* The text view draws pictures without their mask, so the one
+             * for chat is laid on the chat's white; the list has its own. */
+            uint8_t flat[AVATAR_BYTES];
+            for (int i = 0; i < AVATAR_SIZE * AVATAR_SIZE; i++) {
+                int a = d[i * 4 + 3];
+                for (int k = 0; k < 3; k++)
+                    flat[i * 4 + k] = (uint8_t)((d[i * 4 + k] * a + 255 * (255 - a)) / 255);
+                flat[i * 4 + 3] = 255;
+            }
+            e->pix = avatar_pixmap(flat, 16);
+            e->icon = avatar_pixmap(d, 16);
+        }
+        if (e && !e->pix)
+            e->failed = 1;
+        if (A.ewin)
+            WMRedisplayWidget(A.elist);
+    } else if (d && kind == KIND_SOUND && l >= 2 && l <= SOUND_MAX_BYTES && l % 2 == 0) {
+        for (int i = 0; i < A.nsnd; i++)
+            if (!strcmp(A.snd[i].name, name) && !A.snd[i].pcm) {
+                A.snd[i].n = l / 2;
+                A.snd[i].pcm = malloc(l);
+                for (size_t k = 0; k < l / 2; k++)      /* little-endian on the wire */
+                    A.snd[i].pcm[k] = (int16_t)(d[k * 2] | d[k * 2 + 1] << 8);
+            }
+    }
+    assets_fetch();
+}
+
+static void draw_emoji(WMList *l, int index, Drawable d, char *text, int state, WMRect *r)
+{
+    (void)l; (void)text;
+    char label[32];
+    draw_row_bg(d, state, r);
+    if (index < 0 || index >= A.nemo)
+        return;
+    if (A.emo[index].icon)
+        WMDrawPixmap(A.emo[index].icon, d, r->pos.x + 4, r->pos.y + (r->size.height - 16) / 2);
+    snprintf(label, sizeof label, ":%s:", A.emo[index].name);
+    WMDrawString(A.scr, d, A.black, A.font, r->pos.x + 28, r->pos.y + (r->size.height - (int)WMFontHeight(A.font)) / 2,
+                 label, strlen(label));
+}
+
+/* Any picture Window Maker can read, cropped to a centred square and
+ * scaled to 32 by 32 RGBA. Used for profile pictures and for emoji. */
+static int load_picture(const char *path, uint8_t out[AVATAR_BYTES], char *msg, size_t msglen)
+{
+    struct stat sb;
+    RImage *img = NULL;
+    int ok = 0;
+    if (stat(path, &sb) || !S_ISREG(sb.st_mode) || sb.st_size > 64 * 1024 * 1024)
+        snprintf(msg, msglen, "That is not a picture file Kodiak can use.");
+    else if (!(img = RLoadImage(WMScreenRContext(A.scr), path, 0)))
+        snprintf(msg, msglen, "Could not read that picture: %s", RMessageForError(RErrorCode));
+    else {
+        /* Averaged down by hand: the library's smooth scaler throws the
+         * transparency away. Colours are weighted by their opacity so that
+         * see-through pixels do not darken the edges. */
+        int side = img->width < img->height ? img->width : img->height;
+        int ox = (img->width - side) / 2, oy = (img->height - side) / 2;
+        int step = img->format == RRGBAFormat ? 4 : 3;
+        for (int y = 0; y < AVATAR_SIZE; y++)
+            for (int x = 0; x < AVATAR_SIZE; x++) {
+                int x0 = x * side / AVATAR_SIZE, x1 = (x + 1) * side / AVATAR_SIZE;
+                int y0 = y * side / AVATAR_SIZE, y1 = (y + 1) * side / AVATAR_SIZE;
+                uint64_t sum[3] = { 0, 0, 0 }, alpha = 0, n = 0;
+                if (x1 <= x0)
+                    x1 = x0 + 1;
+                if (y1 <= y0)
+                    y1 = y0 + 1;
+                for (int sy = y0; sy < y1; sy++)
+                    for (int sx = x0; sx < x1; sx++) {
+                        const unsigned char *px = img->data + ((size_t)(oy + sy) * (size_t)img->width + (size_t)(ox + sx)) * (size_t)step;
+                        unsigned a = step == 4 ? px[3] : 255;
+                        for (int k = 0; k < 3; k++)
+                            sum[k] += (uint64_t)px[k] * a;
+                        alpha += a;
+                        n++;
+                    }
+                uint8_t *o = out + (y * AVATAR_SIZE + x) * 4;
+                for (int k = 0; k < 3; k++)
+                    o[k] = alpha ? (uint8_t)(sum[k] / alpha) : 0;
+                o[3] = (uint8_t)(alpha / n);
+            }
+        ok = 1;
+    }
+    if (img)
+        RReleaseImage(img);
+    return ok;
+}
+
+/* A file name turned into a name the server accepts: "Cool Cat.png" -> "cool_cat". */
+static void asset_name_from(const char *path, char *out, size_t len)
+{
+    const char *base = strrchr(path, '/');
+    size_t n = 0;
+    base = base ? base + 1 : path;
+    for (; *base && *base != '.' && n + 1 < len && n < 24; base++) {
+        char c = *base;
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c - 'A' + 'a');
+        out[n++] = ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) ? c : '_';
+    }
+    out[n] = 0;
+}
+
+static char *pick_file(WMWindow *owner, const char *title)
+{
+    WMOpenPanel *panel = WMGetOpenPanel(A.scr);
+    WMSetFilePanelCanChooseDirectories(panel, False);
+    WMSetFilePanelCanChooseFiles(panel, True);
+    if (!WMRunModalFilePanelForDirectory(panel, owner, getenv("HOME"), (char *)title, NULL))
+        return NULL;
+    return WMGetFilePanelFileName(panel);
+}
+
+static int can_manage_assets(WMWindow *owner)
+{
+    if (!need_conn())
+        return 0;
+    if (A.perms & P_ACCOUNTS)
+        return 1;
+    WMRunAlertPanel(A.scr, owner, "Emoji and Sounds", "Only administrators can change the server's emoji and sounds.", "OK", NULL, NULL);
+    return 0;
+}
+
+static void asset_add(int kind)
+{
+    char msg[300], suggested[28], *path, *name;
+    uint8_t px[AVATAR_BYTES];
+    static int16_t pcm[SOUND_MAX_BYTES / 2];
+    size_t samples = 0;
+    if (!can_manage_assets(A.ewin) || !(path = pick_file(A.ewin, kind == KIND_EMOJI ? "Choose a picture for the emoji" : "Choose a short sound")))
+        return;
+    if (kind == KIND_EMOJI) {
+        if (!load_picture(path, px, msg, sizeof msg)) {
+            WMRunAlertPanel(A.scr, A.ewin, "Emoji", msg, "OK", NULL, NULL);
+            wfree(path);
+            return;
+        }
+    } else if (!(samples = audio_load(path, pcm, SOUND_MAX_BYTES / 2)) || samples < 160) {
+        WMRunAlertPanel(A.scr, A.ewin, "Sound",
+                        "That file could not be read as sound. WAV files always work; other formats need ffmpeg installed.",
+                        "OK", NULL, NULL);
+        wfree(path);
+        return;
+    }
+    asset_name_from(path, suggested, sizeof suggested);
+    wfree(path);
+    name = WMRunInputPanel(A.scr, A.ewin, kind == KIND_EMOJI ? "New Emoji" : "New Sound",
+                           "Name (lower-case letters, digits and _):", suggested, "Add", "Cancel");
+    if (!name)
+        return;
+    if (!asset_name_ok(name))
+        WMRunAlertPanel(A.scr, A.ewin, "Name", "Use lower-case letters, digits and underscore only, 24 at most.", "OK", NULL, NULL);
+    else if (A.conn) {
+        begin(T_ASSET_SET);
+        msg_u8(&rq, F_KIND, (uint8_t)kind);
+        msg_str(&rq, F_NAME, name);
+        if (kind == KIND_EMOJI)
+            msg_put(&rq, F_DATA, px, AVATAR_BYTES);
+        else {
+            uint8_t *le = malloc(samples * 2);
+            for (size_t i = 0; i < samples; i++) {
+                le[i * 2] = (uint8_t)(pcm[i] & 0xff);
+                le[i * 2 + 1] = (uint8_t)((pcm[i] >> 8) & 0xff);
+            }
+            msg_put(&rq, F_DATA, le, samples * 2);
+            free(le);
+        }
+        submit(K_NONE, NULL, NULL, 0);
+    }
+    wfree(name);
+}
+
+static void asset_remove(int kind)
+{
+    int row = WMGetListSelectedItemRow(kind == KIND_EMOJI ? A.elist : A.slist);
+    const char *name;
+    char q[120];
+    if (row < 0 || row >= (kind == KIND_EMOJI ? A.nemo : A.nsnd) || !can_manage_assets(A.ewin))
+        return;
+    name = kind == KIND_EMOJI ? A.emo[row].name : A.snd[row].name;
+    snprintf(q, sizeof q, "Remove \"%s\" from the server for everyone?", name);
+    if (WMRunAlertPanel(A.scr, A.ewin, "Remove", q, "Cancel", "Remove", NULL) != WAPRAlternate || !A.conn)
+        return;
+    begin(T_ASSET_SET);
+    msg_u8(&rq, F_KIND, (uint8_t)kind);
+    msg_str(&rq, F_NAME, name);
+    submit(K_NONE, NULL, NULL, 0);
+}
+
+static void emoji_add(WMWidget *w, void *d) { (void)w; (void)d; asset_add(KIND_EMOJI); }
+static void emoji_remove(WMWidget *w, void *d) { (void)w; (void)d; asset_remove(KIND_EMOJI); }
+static void sound_add(WMWidget *w, void *d) { (void)w; (void)d; asset_add(KIND_SOUND); }
+static void sound_remove(WMWidget *w, void *d) { (void)w; (void)d; asset_remove(KIND_SOUND); }
+
+/* Put :name: at the end of whatever is being typed in the main chat. */
+static void emoji_insert(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    int row = WMGetListSelectedItemRow(A.elist);
+    if (row < 0 || row >= A.nemo)
+        return;
+    char *have = field(A.input), next[2100];
+    snprintf(next, sizeof next, "%s%s:%s: ", have, *have && have[strlen(have) - 1] != ' ' ? " " : "", A.emo[row].name);
+    WMSetTextFieldText(A.input, next);
+    wfree(have);
+    WMSelectTabViewItemAtIndex(A.tabs, TAB_CHAT);
+    XMapRaised(A.dpy, WMWidgetXID(A.win));
+    WMSetFocusToWidget(A.input);
+}
+
+static void sound_preview(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    int row = WMGetListSelectedItemRow(A.slist);
+    if (row < 0 || row >= A.nsnd)
+        return;
+    if (!voice_available())
+        WMRunAlertPanel(A.scr, A.ewin, "Sound", voice_error(), "OK", NULL, NULL);
+    else if (A.snd[row].pcm)
+        sound_play(A.snd[row].pcm, A.snd[row].n);
+}
+
+/* "/sound name": everyone in the chat (or room) hears one of the server's sounds. */
+static void send_sound(const char *name, uint32_t room)
+{
+    char text[80];
+    if (!need_conn())
+        return;
+    snprintf(text, sizeof text, "plays %s", name);
+    begin(T_CHAT_SEND);
+    if (room)
+        msg_u32(&rq, F_ROOM_ID, room);
+    msg_str(&rq, F_TEXT, text);
+    msg_u8(&rq, F_EMOTE, 1);
+    msg_str(&rq, F_NAME, name);
+    submit(K_NONE, NULL, NULL, 0);
+}
+
+static void sound_to_chat(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    int row = WMGetListSelectedItemRow(A.slist);
+    if (row >= 0 && row < A.nsnd)
+        send_sound(A.snd[row].name, 0);
+}
+
+static void sounds_toggle(WMWidget *w, void *d)
+{
+    (void)d;
+    WMSetUDStringForKey(A.ud, WMGetButtonSelected((WMButton *)w) ? "YES" : "NO", "Sounds");
+    WMSynchronizeUserDefaults(A.ud);
+}
+
+static void assets_close(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (A.ewin) {
+        WMDestroyWidget(A.ewin);
+        A.ewin = NULL;
+    }
+}
+
+static void show_assets(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (A.ewin) {
+        XMapRaised(A.dpy, WMWidgetXID(A.ewin));
+        return;
+    }
+    char *on = WMGetUDStringForKey(A.ud, "Sounds");
+    A.ewin = WMCreateWindowWithStyle(A.scr, "assets", WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask);
+    WMSetWindowTitle(A.ewin, "Emoji and Sounds");
+    WMResizeWidget(A.ewin, 470, 372);
+    WMSetWindowCloseAction(A.ewin, assets_close, NULL);
+
+    label(A.ewin, "Emoji", 12, 8, 100, A.bold);
+    WMSetLabelTextColor(label(A.ewin, "Type :name: in chat", 70, 9, 150, A.small), A.dark);
+    A.elist = WMCreateList(A.ewin);
+    WMSetListUserDrawProc(A.elist, draw_emoji);
+    WMSetListUserDrawItemHeight(A.elist, 22);
+    place(A.elist, 12, 28, 216, 226);
+    WMSetListDoubleAction(A.elist, emoji_insert, NULL);
+    place(button(A.ewin, "Insert", emoji_insert), 12, 262, 68, 26);
+    place(button(A.ewin, "Add...", emoji_add), 86, 262, 68, 26);
+    place(button(A.ewin, "Remove", emoji_remove), 160, 262, 68, 26);
+
+    label(A.ewin, "Sounds", 242, 8, 100, A.bold);
+    WMSetLabelTextColor(label(A.ewin, "Type /sound name in chat", 300, 9, 160, A.small), A.dark);
+    A.slist = WMCreateList(A.ewin);
+    place(A.slist, 242, 28, 216, 196);
+    WMSetListDoubleAction(A.slist, sound_preview, NULL);
+    place(button(A.ewin, "Listen", sound_preview), 242, 232, 104, 26);
+    place(button(A.ewin, "Play to Chat", sound_to_chat), 354, 232, 104, 26);
+    place(button(A.ewin, "Add...", sound_add), 242, 262, 104, 26);
+    place(button(A.ewin, "Remove", sound_remove), 354, 262, 104, 26);
+
+    WMButton *sw = WMCreateSwitchButton(A.ewin);
+    WMSetButtonText(sw, "Play sounds on this computer");
+    place(sw, 12, 300, 300, 20);
+    WMSetButtonSelected(sw, !(on && !strcasecmp(on, "NO")));
+    WMSetButtonAction(sw, sounds_toggle, NULL);
+    WMSetLabelTextColor(label(A.ewin, "Sounds named message, mention, join, leave, news or announce play by themselves.", 12, 326, 450, A.small), A.dark);
+    WMSetLabelTextColor(label(A.ewin, "Adding and removing is for administrators.", 12, 344, 450, A.small), A.dark);
+    show_window(A.ewin);
+    assets_fill();
+}
+
+/* ------------------------------------------------------------ music in a room */
+
+static void music_fill(void)
+{
+    char now[200], where[140];
+    if (!A.muswin)
+        return;
+    Room *r = find_room(A.music_room);
+    WMClearList(A.muslist);
+    for (int i = 0; i < A.nmq; i++)
+        WMAddListItem(A.muslist, A.mq[i].title);
+    snprintf(where, sizeof where, r ? "Playing into the room: %s" : "Open a room and press Music... there.", r ? r->name : "");
+    WMSetLabelText(A.musroom, where);
+    if (A.music_title[0])
+        snprintf(now, sizeof now, "Now: %s", A.music_title);
+    else if (r && r->music[0] && r->dj != A.myid) {
+        User *u = find_user(r->dj);
+        snprintf(now, sizeof now, "%.40s is playing: %s", u ? u->nick : "Someone", r->music);
+    } else
+        snprintf(now, sizeof now, "Nothing is playing.");
+    WMSetLabelText(A.musnow, now);
+}
+
+static void music_tell(const char *title)
+{
+    if (!A.conn || !A.music_room)
+        return;
+    begin(T_MUSIC_INFO);
+    msg_u32(&rq, F_ROOM_ID, A.music_room);
+    msg_str(&rq, F_TEXT, title);
+    submit(K_NONE, NULL, NULL, 0);
+}
+
+/* Start the next track in the queue, or fall silent. The room is told
+ * first; the music starts when the server agrees (it refuses if someone
+ * else is already playing there). */
+static void music_next(void)
+{
+    music_stop();
+    A.music_title[0] = 0;
+    if (!A.nmq || !A.conn || !find_room(A.music_room)) {
+        music_tell("");
+        music_fill();
+        return;
+    }
+    Track t = A.mq[0];
+    memmove(&A.mq[0], &A.mq[1], sizeof(Track) * (size_t)(--A.nmq));
+    begin(T_MUSIC_INFO);
+    msg_u32(&rq, F_ROOM_ID, A.music_room);
+    msg_str(&rq, F_TEXT, t.title);
+    submit(K_MUSICGO, t.path, t.title, 0);
+    music_fill();
+}
+
+static void music_go(const char *path, const char *title)
+{
+    if (music_start(path)) {
+        alert("%s", voice_error());
+        music_tell("");
+        A.nmq = 0;
+    } else
+        snprintf(A.music_title, sizeof A.music_title, "%s", title);
+    music_fill();
+}
+
+static void music_halt(void)
+{
+    int was = music_running() || A.music_title[0];
+    music_stop();
+    A.nmq = A.nmwait = 0;
+    A.music_title[0] = 0;
+    if (was)
+        music_tell("");
+    music_fill();
+}
+
+static void music_enqueue(const char *path)
+{
+    const char *base = strrchr(path, '/');
+    Track t;
+    memset(&t, 0, sizeof t);
+    if (strlen(path) >= sizeof t.path || A.nmq >= 500)
+        return;
+    snprintf(t.path, sizeof t.path, "%s", path);
+    snprintf(t.title, sizeof t.title, "%.120s", base ? base + 1 : path);
+    char *dot = strrchr(t.title, '.');
+    if (dot && dot != t.title)
+        *dot = 0;                               /* "Song.ogg" is announced as "Song" */
+    text_clean(t.title, 0);
+    A.mq = realloc(A.mq, sizeof(Track) * (size_t)(A.nmq + 1));
+    A.mq[A.nmq++] = t;
+    if (!music_running() && !A.music_title[0])
+        music_next();
+    else
+        music_fill();
+}
+
+static int music_ready(void)
+{
+    if (!need_conn())
+        return 0;
+    if (!voice_available()) {
+        WMRunAlertPanel(A.scr, A.muswin, "Music", voice_error(), "OK", NULL, NULL);
+        return 0;
+    }
+    if (!find_room(A.music_room)) {
+        WMRunAlertPanel(A.scr, A.muswin, "Music", "Music plays into a room. Open a room and press Music... there.", "OK", NULL, NULL);
+        return 0;
+    }
+    return 1;
+}
+
+static void music_add(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (!music_ready())
+        return;
+    char *path = pick_file(A.muswin, "Choose music to play");
+    if (path) {
+        music_enqueue(path);
+        wfree(path);
+    }
+}
+
+/* Play the file selected in the Files tab: it is downloaded to a cache
+ * folder first, then queued. */
+static void music_add_server(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    char dir[1100], local[2048];
+    struct stat sb;
+    int row = WMGetListSelectedItemRow(A.files);
+    if (!music_ready())
+        return;
+    if (row < 0 || row >= A.nf || A.f[row].dir) {
+        WMRunAlertPanel(A.scr, A.muswin, "Music", "Select a music file in the Files tab first, then press this.", "OK", NULL, NULL);
+        return;
+    }
+    if (!(A.perms & P_DOWNLOAD)) {
+        WMRunAlertPanel(A.scr, A.muswin, "Music", "You are not allowed to download from this server.", "OK", NULL, NULL);
+        return;
+    }
+    snprintf(dir, sizeof dir, "%s/.cache", getenv("HOME") ? getenv("HOME") : "/tmp");
+    mkdir(dir, 0700);
+    snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "/kodiak-music");
+    mkdir(dir, 0700);
+    snprintf(local, sizeof local, "%s/%s", dir, A.f[row].name);
+    if (!stat(local, &sb) && (uint64_t)sb.st_size == A.f[row].size) {
+        music_enqueue(local);                   /* fetched before */
+        return;
+    }
+    unlink(local);
+    A.mwait = realloc(A.mwait, sizeof *A.mwait * (size_t)(A.nmwait + 1));
+    snprintf(A.mwait[A.nmwait++], sizeof *A.mwait, "%s", local);
+    queue_xfer(0, A.f[row].path, local, A.f[row].name, A.f[row].size);
+    queue_changed();
+    chat_note("Fetching %s to play it.", A.f[row].name);
+}
+
+/* A download finished: was it music we were waiting for? */
+static void music_arrivals(void)
+{
+    for (int i = 0; i < A.nmwait; i++)
+        for (int k = 0; k < A.nx; k++) {
+            Xfer *x = A.x[k];
+            if (x->upload || strcmp(x->local, A.mwait[i]) || x->state == XF_RUN || x->state == XF_WAIT)
+                continue;
+            if (x->state == XF_DONE)
+                music_enqueue(A.mwait[i]);
+            memmove(&A.mwait[i], &A.mwait[i + 1], sizeof *A.mwait * (size_t)(A.nmwait - i - 1));
+            A.nmwait--;
+            i--;
+            break;
+        }
+}
+
+static void music_skip(WMWidget *w, void *d) { (void)w; (void)d; if (music_running() || A.nmq) music_next(); }
+static void music_stop_all(WMWidget *w, void *d) { (void)w; (void)d; music_halt(); }
+
+static void music_mute(WMWidget *w, void *d)
+{
+    (void)d;
+    int muted = WMGetButtonSelected((WMButton *)w);
+    music_set_muted(muted);
+    WMSetUDStringForKey(A.ud, muted ? "YES" : "NO", "MuteMusic");
+    WMSynchronizeUserDefaults(A.ud);
+}
+
+static void music_close(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (A.muswin) {
+        WMDestroyWidget(A.muswin);
+        A.muswin = NULL;                        /* closing the window does not stop the music */
+    }
+}
+
+/* "Music..." in a room window: that room becomes the one music plays into. */
+static void show_music(WMWidget *w, void *d)
+{
+    (void)w;
+    Room *r = d;
+    if (r && r->id != A.music_room) {
+        if (music_running() || A.music_title[0] || A.nmq)
+            music_halt();                       /* one room at a time */
+        A.music_room = r->id;
+    }
+    if (A.muswin) {
+        XMapRaised(A.dpy, WMWidgetXID(A.muswin));
+        music_fill();
+        return;
+    }
+    char *muted = WMGetUDStringForKey(A.ud, "MuteMusic");
+    A.muswin = WMCreateWindowWithStyle(A.scr, "music", WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask);
+    WMSetWindowTitle(A.muswin, "Music");
+    WMResizeWidget(A.muswin, 400, 336);
+    WMSetWindowCloseAction(A.muswin, music_close, NULL);
+    A.musroom = label(A.muswin, "", 12, 8, 376, A.bold);
+    A.musnow = label(A.muswin, "", 12, 28, 376, NULL);
+    WMSetLabelTextColor(label(A.muswin, "Up next:", 12, 52, 200, A.small), A.dark);
+    A.muslist = WMCreateList(A.muswin);
+    place(A.muslist, 12, 70, 376, 160);
+    place(button(A.muswin, "Add Files...", music_add), 12, 238, 110, 26);
+    place(button(A.muswin, "Add from Files Tab", music_add_server), 128, 238, 144, 26);
+    place(button(A.muswin, "Skip", music_skip), 278, 238, 52, 26);
+    place(button(A.muswin, "Stop", music_stop_all), 336, 238, 52, 26);
+    A.musmute = WMCreateSwitchButton(A.muswin);
+    WMSetButtonText(A.musmute, "Mute music on this computer");
+    place(A.musmute, 12, 274, 300, 20);
+    WMSetButtonSelected(A.musmute, muted && !strcasecmp(muted, "YES"));
+    WMSetButtonAction(A.musmute, music_mute, NULL);
+    WMSetLabelTextColor(label(A.muswin, "Everyone in the room hears what you play. One person plays at a time.", 12, 300, 380, A.small), A.dark);
+    WMSetLabelTextColor(label(A.muswin, "Playing needs ffmpeg installed; listening does not.", 12, 316, 380, A.small), A.dark);
+    show_window(A.muswin);
+    music_fill();
+}
+
+/* "/play FILE", "/skip" and "/stop" typed in a room. */
+static void music_command(Room *r, const char *s)
+{
+    if (!need_conn())
+        return;
+    if (!voice_available()) {
+        text_note(r->text, voice_error());
+        return;
+    }
+    if (r->id != A.music_room) {
+        if (music_running() || A.music_title[0] || A.nmq)
+            music_halt();                       /* one room at a time */
+        A.music_room = r->id;
+    }
+    if (!strcmp(s, "/skip")) {
+        if (music_running() || A.nmq)
+            music_next();
+    } else if (!strcmp(s, "/stop"))
+        music_halt();
+    else {
+        char path[4096];
+        const char *f = s + 6, *home = getenv("HOME");
+        struct stat sb;
+        while (*f == ' ')
+            f++;
+        if (f[0] == '~' && f[1] == '/' && home)
+            snprintf(path, sizeof path, "%s%s", home, f + 1);
+        else
+            snprintf(path, sizeof path, "%s", f);
+        if (stat(path, &sb) || !S_ISREG(sb.st_mode))
+            text_note(r->text, "That file was not found. Give the whole path, as in /play ~/Music/song.ogg");
+        else
+            music_enqueue(path);
+    }
+    music_fill();
+}
+
+/* The room music was playing into has gone (closed, or we disconnected). */
+static void music_room_gone(uint32_t id)
+{
+    if (id && id == A.music_room) {
+        music_stop();
+        A.nmq = A.nmwait = 0;
+        A.music_title[0] = 0;
+        A.music_room = 0;
+        music_fill();
+    }
+}
+
 /* ------------------------------------------------------------ replies and events */
 
 static void parse_user(const uint8_t *d, size_t l, User *u)
@@ -3351,6 +4203,14 @@ static void on_reply(const Msg *m, Pending *p)
             walk_reply(NULL, p->a, p->b, (int)p->n);
         else if (p->kind == K_QUIET) {
             /* expected to fail sometimes (a folder that is already there) */
+        } else if (p->kind == K_ASSET) {
+            asset_failed((int)p->n, p->a);
+        } else if (p->kind == K_ASSETS) {       /* an older server: no emoji, but there is still history */
+            ask_history();
+        } else if (p->kind == K_MUSICGO) {      /* someone else is playing there */
+            A.nmq = 0;
+            A.music_title[0] = 0;
+            alert("%s", *t ? t : "The server did not let the music start.");
         }
         else if (p->kind == K_AVATAR) {
             A.av_pending -= A.av_pending > 0;
@@ -3412,6 +4272,9 @@ static void on_reply(const Msg *m, Pending *p)
     }
     case K_HISTORY: got_history(m); break;
     case K_MEMBERS: got_members(m); break;
+    case K_ASSETS: got_assets(m); break;
+    case K_ASSET: got_asset(m, (int)p->n, p->a); break;
+    case K_MUSICGO: music_go(p->a, p->b); break;
     case K_BANS: got_bans(m); break;
     case K_LOG: got_log(m); break;
     case K_ACCTS: got_accounts(m); break;
@@ -3461,6 +4324,10 @@ static void on_frame(const Msg *m, void *ud)
         msg_get_u64(m, F_TIME, &when);
         uint32_t rid = 0;
         msg_get_u32(m, F_ROOM_ID, &rid);
+        char *sound = msg_dup_str(m, F_NAME);           /* "/sound name": one of the server's sounds */
+        if (*sound && (!rid || find_room(rid)))
+            play_named(sound);
+        free(sound);
         d = msg_get(m, F_EMOTE, &l);
         int emote = d && l == 1 && d[0] == 1;
         Room *room = rid ? find_room(rid) : NULL;
@@ -3475,8 +4342,10 @@ static void on_frame(const Msg *m, void *ud)
             break;
         }
         chat_line(A.chat, nick, text, emote, uid == A.myid, when);
-        if (uid != A.myid && A.nick[0] && strcasestr(text, A.nick))
+        if (uid != A.myid && A.nick[0] && strcasestr(text, A.nick)) {
             speak("%s says %s", nick, text);            /* someone mentioned you */
+            play_named("mention");
+        }
         if (uid != A.myid && !(is_focused() && A.tab == TAB_CHAT))
             A.unread_chat++;
         free(nick);
@@ -3492,6 +4361,7 @@ static void on_frame(const Msg *m, void *ud)
         PM *p = pm_open(uid, nick, 0);
         chat_line(p->text, nick, text, 0, 0, when);
         speak("Message from %s. %s", nick, text);
+        play_named("message");
         if (focus_window() != WMWidgetXID(p->win)) {
             if (!A.unread_pm)
                 chat_note("Private message from %s. Double-click their name to open it.", nick);
@@ -3520,6 +4390,7 @@ static void on_frame(const Msg *m, void *ud)
                 A.u[A.nu++] = u;
                 chat_note("%s joined", u.nick);
                 speak("%s joined", u.nick);
+                play_named("join");
             }
             fill_users();
             for (Room *r = A.rooms; r; r = r->next)
@@ -3530,6 +4401,7 @@ static void on_frame(const Msg *m, void *ud)
         for (int i = 0; i < A.nu; i++)
             if (A.u[i].id == uid) {
                 chat_note("%s left", A.u[i].nick);
+                play_named("leave");
                 user_release(&A.u[i]);
                 memmove(&A.u[i], &A.u[i + 1], sizeof(User) * (A.nu - i - 1));
                 A.nu--;
@@ -3598,6 +4470,52 @@ static void on_frame(const Msg *m, void *ud)
         }
         break;
     }
+    case E_MUSIC: {
+        uint32_t rid = 0;
+        msg_get_u32(m, F_ROOM_ID, &rid);
+        d = msg_get(m, F_AUDIO, &l);
+        if (find_room(rid) && d && l)
+            music_play(uid, d, (int)l);
+        break;
+    }
+    case E_MUSIC_INFO: {
+        uint32_t rid = 0;
+        char *title = msg_dup_str(m, F_TEXT), note[300];
+        msg_get_u32(m, F_ROOM_ID, &rid);
+        Room *r = find_room(rid);
+        User *u = find_user(uid);
+        text_clean(title, 0);
+        if (r) {
+            if (*title)
+                snprintf(note, sizeof note, "%s is playing: %s", u ? u->nick : "Someone", title);
+            else
+                snprintf(note, sizeof note, "The music stopped.");
+            if (*title || r->music[0])
+                text_note(r->text, note);
+            snprintf(r->music, sizeof r->music, "%s", title);
+            r->dj = *title ? uid : 0;
+            room_title(r);
+            music_fill();
+        }
+        free(title);
+        break;
+    }
+    case E_ASSET_CHANGE: {
+        uint32_t there = 0;
+        char *name = msg_dup_str(m, F_NAME);
+        d = msg_get(m, F_KIND, &l);
+        msg_get_u32(m, F_COUNT, &there);
+        if (d && l == 1) {
+            if (there)
+                asset_known(d[0], name);
+            else
+                asset_forget(d[0], name);
+            assets_fill();
+            assets_fetch();
+        }
+        free(name);
+        break;
+    }
     case E_ROOM_TOPIC: {
         uint32_t rid = 0;
         char *topic = msg_dup_str(m, F_TEXT), *who = msg_dup_str(m, F_NICK), note[300];
@@ -3621,6 +4539,7 @@ static void on_frame(const Msg *m, void *ud)
             rooms_refresh();
         break;
     case E_NEWS_POSTED:
+        play_named("news");
         if (!(is_focused() && A.tab == TAB_NEWS))
             A.news_flag = 1;
         reload_news();
@@ -3633,6 +4552,7 @@ static void on_frame(const Msg *m, void *ud)
         char *text = msg_dup_str(m, F_TEXT);
         WMFreezeText(A.chat);
         stamp(A.chat, 0);
+        play_named("announce");
         text_add(A.chat, A.bold, A.red, "Server announcement: ");
         text_add(A.chat, A.bold, A.black, text);
         text_end(A.chat);
@@ -3698,6 +4618,8 @@ static void disconnect(const char *why)
         }
     voice_talk(0);
     A.talk_room = 0;
+    music_room_gone(A.music_room);
+    assets_clear();
     while (A.rooms)
         room_destroy(A.rooms);
     rooms_close(NULL, NULL);
@@ -3836,9 +4758,10 @@ static int do_connect(const char *host, int port, const char *login, const char 
     WMSetButtonEnabled(A.bdel, (A.perms & P_DELETE) != 0);
     begin(T_USER_LIST);
     submit(K_USERS, NULL, NULL, 0);
-    begin(T_CHAT_HISTORY);
-    msg_u32(&rq, F_ROOM_ID, 0);
-    submit(K_HISTORY, NULL, NULL, 0);
+    /* the emoji come first, so the earlier chat can be drawn with them */
+    A.hist_asked = 0;
+    begin(T_ASSET_LIST);
+    submit(K_ASSETS, NULL, NULL, 0);
     reload_files("");
     reload_news();
     update_status();
@@ -4087,6 +5010,8 @@ static void about(void)
 
 static void quit(void)
 {
+    music_stop();
+    voice_talk(0);
     disconnect(NULL);
     unlink(A.status_path);
     exit(0);
@@ -4111,7 +5036,7 @@ static void broadcast(void)
 }
 
 enum { M_ABOUT = 1, M_CONNECT, M_DISCONNECT, M_NICK, M_BROADCAST, M_FOLDER, M_HIDE, M_QUIT,
-       M_FIND, M_ROOMS, M_ACCOUNTS, M_MEMBERS, M_PASSWD, M_BANS, M_LOG, M_SPEECH, M_TAB = 100 };
+       M_FIND, M_ROOMS, M_ACCOUNTS, M_MEMBERS, M_PASSWD, M_BANS, M_LOG, M_SPEECH, M_ASSETS, M_MUSIC, M_TAB = 100 };
 
 static void menu_action(void *data, int code, Time t)
 {
@@ -4130,6 +5055,8 @@ static void menu_action(void *data, int code, Time t)
     case M_BANS: show_bans(NULL, NULL); break;
     case M_LOG: show_log(NULL, NULL); break;
     case M_SPEECH: show_speech(NULL, NULL); break;
+    case M_ASSETS: show_assets(NULL, NULL); break;
+    case M_MUSIC: show_music(NULL, NULL); break;
     case M_BROADCAST: broadcast(); break;
     case M_FOLDER: files_folder(NULL, NULL); break;
     case M_HIDE: WMHideApplication(A.wmapp); break;
@@ -4176,6 +5103,8 @@ static void make_menu(void)
     WMMenuAddItem(view, "Transfers", menu_action, (void *)(long)(M_TAB + TAB_XFERS), NULL, NULL);
     WMMenuAddSubmenu(menu, "View", view);
     WMMenuAddItem(menu, "Profile...", menu_action, (void *)M_NICK, NULL, NULL);
+    WMMenuAddItem(menu, "Emoji and Sounds...", menu_action, (void *)M_ASSETS, NULL, NULL);
+    WMMenuAddItem(menu, "Music...", menu_action, (void *)M_MUSIC, NULL, NULL);
     WMMenuAddItem(menu, "Speech...", menu_action, (void *)M_SPEECH, NULL, NULL);
     WMMenuAddItem(menu, "Download Folder...", menu_action, (void *)M_FOLDER, NULL, NULL);
     WMMenuAddItem(menu, "Hide", menu_action, (void *)M_HIDE, NULL, "h");
@@ -4527,6 +5456,10 @@ int main(int argc, char **argv)
     fcntl(A.vpipe[0], F_SETFD, FD_CLOEXEC);
     fcntl(A.vpipe[1], F_SETFD, FD_CLOEXEC);
     voice_init(A.vpipe[1]);
+    {
+        char *muted = WMGetUDStringForKey(WMGetStandardUserDefaults(), "MuteMusic");
+        music_set_muted(muted && !strcasecmp(muted, "YES"));
+    }
     for (int i = 0; i < 2; i++) {
         fcntl(A.xpipe[i], F_SETFL, O_NONBLOCK);
         fcntl(A.sigpipe[i], F_SETFL, O_NONBLOCK);

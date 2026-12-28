@@ -176,6 +176,16 @@ static void on_event(const Msg *m)
         free(who);
         break;
     }
+    case E_MUSIC_INFO: {
+        char *t = str(m, F_TEXT, 0);
+        stamp(0);
+        if (*t)
+            out("-- %s is playing music in the room: %s (not heard in a terminal)\n", nick_of(uid), t);
+        else
+            out("-- the music stopped\n");
+        free(t);
+        break;
+    }
     case E_NEWS_POSTED:
         stamp(0);
         out("-- there is a new post on the news board (/news)\n");

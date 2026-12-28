@@ -41,17 +41,19 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 | 0x05 | AVATAR_GET | USER_ID | USER_ID, AVATAR |
 | 0x06 | REGISTER | LOGIN, PASSWORD | TEXT (first frame on a connection, instead of LOGIN) |
 | 0x07 | PASSWD | PASSWORD (current), NEW_PASSWORD | |
-| 0x10 | CHAT_SEND | TEXT, EMOTE, ROOM_ID (absent or 0 = main chat) | |
+| 0x10 | CHAT_SEND | TEXT, EMOTE, ROOM_ID (absent or 0 = main chat), NAME (optional: one of the server's sounds to play with it) | |
 | 0x11 | PM_SEND | USER_ID, TEXT | |
 | 0x12 | ROOM_LIST | | ROOM (repeated) |
 | 0x13 | ROOM_CREATE | NAME, PASSWORD (optional: makes it private) | ROOM_ID |
-| 0x14 | ROOM_JOIN | ROOM_ID, PASSWORD (private rooms) | ROOM_ID, NAME, TEXT (topic), USER_ID (repeated: the members) |
+| 0x14 | ROOM_JOIN | ROOM_ID, PASSWORD (private rooms) | ROOM_ID, NAME, TEXT (topic), USER_ID (repeated: the members), SUBJECT and PARENT_ID (title and player, when music is playing) |
 | 0x15 | ROOM_LEAVE | ROOM_ID | |
 | 0x16 | VOICE | ROOM_ID, AUDIO | none: voice frames are never answered |
 | 0x17 | CHAT_HISTORY | ROOM_ID (0 = main chat) | ROOM_ID, LINE (repeated) |
 | 0x18 | MAIL_SEND | LOGIN, TEXT | |
 | 0x19 | MEMBER_LIST | | ACCOUNT (repeated; the number is 1 when online) |
 | 0x1A | ROOM_TOPIC | ROOM_ID, TEXT | |
+| 0x1B | MUSIC | ROOM_ID, AUDIO | none: music frames are never answered |
+| 0x1C | MUSIC_INFO | ROOM_ID, TEXT (title; empty = stop) | |
 | 0x20 | FILE_LIST | PATH | ENTRY (repeated), TEXT (a note such as "Drop box", when the folder has a rule) |
 | 0x21 | FILE_DOWNLOAD | PATH, OFFSET | TOKEN, SIZE, OFFSET |
 | 0x22 | FILE_UPLOAD | PATH, SIZE | TOKEN, OFFSET |
@@ -77,6 +79,9 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 | 0x71 | ACCT_SET | LOGIN, PERMS, PASSWORD | creates or updates; PASSWORD optional on update |
 | 0x72 | ACCT_DELETE | LOGIN | |
 | 0x7F | PING | | |
+| 0x80 | ASSET_LIST | | ASSET (repeated) |
+| 0x81 | ASSET_GET | KIND, NAME | KIND, NAME, DATA |
+| 0x82 | ASSET_SET | KIND, NAME, DATA (empty to remove) | |
 
 LOGIN must be the first frame on a connection. An empty LOGIN (or "guest")
 joins as a guest if the server allows it.
@@ -85,7 +90,7 @@ joins as a guest if the server allows it.
 
 | Type | Name | Fields |
 |---|---|---|
-| 0x101 | CHAT | USER_ID, NICK, TEXT, EMOTE, TIME, ROOM_ID (room chat only) |
+| 0x101 | CHAT | USER_ID, NICK, TEXT, EMOTE, TIME, ROOM_ID (room chat only), NAME (a sound to play, when the sender asked for one) |
 | 0x102 | PM | USER_ID, NICK, TEXT, TIME |
 | 0x103 | USER_JOIN | USER |
 | 0x104 | USER_LEAVE | USER_ID |
@@ -101,6 +106,9 @@ joins as a guest if the server allows it.
 | 0x10E | VOICE | ROOM_ID, USER_ID, AUDIO (sent to the room's other members) |
 | 0x10F | MAIL | AUTHOR, TEXT, TIME (a message left for you) |
 | 0x110 | ROOM_TOPIC | ROOM_ID, TEXT, NICK (sent to the room's members) |
+| 0x111 | ASSET_CHANGE | KIND, NAME, COUNT (1 = added or replaced, 0 = removed), TIME |
+| 0x112 | MUSIC | ROOM_ID, USER_ID, AUDIO (sent to the room's other members) |
+| 0x113 | MUSIC_INFO | ROOM_ID, USER_ID, TEXT (title; empty = the music stopped) |
 
 ## Fields
 
@@ -141,9 +149,12 @@ joins as a guest if the server allows it.
 | 33 | ACCOUNT | u32 perms (top bit set: awaiting approval), login |
 | 34 | AVATAR | exactly 4096 bytes: 32 x 32 pixels, RGBA, row by row |
 | 35 | NEW_PASSWORD | UTF-8 |
-| 36 | AUDIO | one Opus frame: 16 kHz, mono, 20 ms |
+| 36 | AUDIO | one 20 ms Opus frame: 16 kHz mono for voice, 48 kHz stereo for music |
 | 37 | LINE | u64 time, u8 emote, u16 nick length, nick, text |
 | 38 | BAN | u64 time, then five lines of text: address, account, nickname, reason, who banned |
+| 39 | KIND | u8: 1 emoji, 2 sound |
+| 40 | DATA | bytes (see "Emoji and sounds") |
+| 41 | ASSET | u8 kind, u64 time last changed, name |
 
 Error codes: 1 bad request, 2 authentication, 3 denied, 4 not found,
 5 already exists, 6 full, 7 internal.
@@ -167,10 +178,44 @@ Joining a room needs only the chat permission.
 
 A client that is a member of a room sends VOICE frames, each carrying one
 20 ms Opus frame (16 kHz mono). The server answers nothing and relays each
-frame as a VOICE event to the room's other members. Voice is best-effort:
-the server drops frames from a sender who exceeds 80 a second and frames
-for a listener whose queue is filling up, rather than delaying anything
-else.
+frame as a VOICE event to the room's other members. Sound is best-effort:
+the server drops frames from a sender who exceeds 140 a second (voice and
+music together) and frames for a listener whose queue is filling up, rather
+than delaying anything else.
+
+## Music in a room
+
+One member at a time may play music into a room. They first send MUSIC_INFO
+with the track's title; the server refuses if someone else is playing (a
+player who has sent nothing for 15 seconds no longer counts) and otherwise
+tells the room with a MUSIC_INFO event. The player then sends MUSIC frames,
+one 20 ms Opus frame each (48 kHz stereo), at the pace they should be heard;
+the server relays them as MUSIC events to the other members and ignores
+MUSIC frames from anyone but the announced player. MUSIC_INFO with an empty
+title, leaving the room or disconnecting ends it. A client joining mid-track
+learns the title and the player from the ROOM_JOIN reply. The server never
+decodes any of it. `allow_music = false` in the server's settings turns the
+feature off.
+
+## Emoji and sounds
+
+A server keeps a small set of pictures and short sounds for its chat, each
+under a name of 1 to 24 characters from `a-z`, `0-9` and `_`:
+
+* an emoji is exactly 4096 bytes, 32 x 32 pixels of RGBA like a profile
+  picture; chat text refers to it as `:name:` and clients draw it in place.
+  The text itself is not changed by the server.
+* a sound is 16 kHz mono signed 16-bit little-endian samples, between 320
+  and 128000 bytes (20 ms to 4 s).
+
+Clients fetch the list after logging in (ASSET_LIST), then each item
+(ASSET_GET), and are told of changes by ASSET_CHANGE. ASSET_SET needs the
+manage-accounts permission; a server holds at most 200 emoji and 50 sounds.
+CHAT_SEND may carry the NAME of a sound: the server passes it on in the CHAT
+event, at most once every 5 seconds per sender, and clients play it. By
+convention clients also play sounds named `message`, `mention`, `join`,
+`leave`, `news` and `announce` when those things happen. The server stores
+these files as they arrive and never interprets them.
 
 ## Accounts made by their owners
 

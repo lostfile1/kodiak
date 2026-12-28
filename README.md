@@ -1,8 +1,8 @@
 # Kodiak
 
 A modern take on Haxial KDX for Window Maker: one small server your friends
-connect to for **chat rooms with voice, private messages, file sharing and a
-threaded news board**. The client is written in WINGs (Window Maker's own
+connect to for **chat rooms with voice and music, private messages, file
+sharing, a threaded news board, and your own emoji and sounds**. The client is written in WINGs (Window Maker's own
 toolkit); there is also a dockapp, a terminal client, and a tracker for
 finding servers.
 
@@ -34,7 +34,8 @@ Debian or Ubuntu:
 Each part also builds alone (`make server`, `make client`, `make dockapp`), so
 a machine that only runs the server needs nothing from X. Without
 `libopus-dev` and `libasound2-dev` the client still builds, just without
-voice.
+voice, music and sounds. Playing music into a room (not listening to it) also
+needs `ffmpeg` installed, as do sounds added from anything but WAV files.
 
 `make deb` builds two Debian packages in `packaging/out/`: `kodiak` (both
 clients and the dockapp) and `kodiakd` (the server with a systemd unit).
@@ -63,7 +64,7 @@ From the Debian package the server runs as a service instead:
 | `port`, `bind` | 10700, all addresses | where to listen |
 | `allow_guest` | true | let people in without an account |
 | `registration` | `"closed"` | `"open"`: anyone may create an account; `"approval"`: new accounts wait for an administrator |
-| `allow_pictures`, `allow_voice` | true | profile pictures, voice in rooms |
+| `allow_pictures`, `allow_voice`, `allow_music` | true | profile pictures, voice in rooms, music in rooms |
 | `history_lines` | 100 | main-chat lines shown to people who join later |
 | `max_upload_bytes` | 8 GB | largest single upload |
 | `upload_quota_mb` | 0 (none) | megabytes each account may upload in total |
@@ -135,6 +136,18 @@ entry as `"host:port#FINGERPRINT"`.
   talking. Nothing is sent while you are quiet. Sound uses ALSA's default
   device (which PipeWire and PulseAudio provide); set `KODIAK_AUDIO_IN` and
   `KODIAK_AUDIO_OUT` to choose others.
+* **Music**: press **Music...** in a room, add files from your computer or
+  the file selected in the Files tab, and everyone in the room hears them,
+  one after another. Skip and Stop are there too, and so are `/play FILE`,
+  `/skip` and `/stop` typed in the room. One person plays at a time. "Mute
+  music on this computer" silences it for you alone. The room's title shows
+  what is playing.
+* **Emoji and Sounds** (in the menu): the server's own emoji, typed as
+  `:name:` in any chat, and its short sounds, sent with `/sound name`.
+  Administrators add them from any picture or sound file and remove them
+  again. Sounds named `message`, `mention`, `join`, `leave`, `news` or
+  `announce` play by themselves when those things happen; untick "Play
+  sounds on this computer" for quiet.
 * **Members** (Server menu): everyone with an account. Leave a message for
   someone who is away; they get it when they next log in.
 * **Profile** (in the menu): your nickname, and either one of eleven little
@@ -161,8 +174,9 @@ never saved.
     kodiak-cli -l yourname my.server.example
 
 The same server from an SSH session: chat, rooms, private messages, files,
-news and left messages. `/help` lists the commands. It has no voice and no
-pictures.
+news and left messages. `/help` lists the commands. It has no sound and no
+pictures; it says what is being played in a room, and shows emoji as their
+`:name:`.
 
 ## Window Maker integration
 
@@ -199,6 +213,10 @@ See `extras/window-maker-menu.txt` for root menu entries and docking tips.
 * Nicknames are unique: nobody can appear under a name someone else is
   using, or under an account name that is not theirs.
 * Text from the network is checked before it is drawn, printed or spoken.
+* Emoji and sounds are raw pixels and raw samples of a fixed, small size:
+  the server stores them without reading them and clients have nothing to
+  parse. Music is decoded only on the computer of the person playing it, by
+  ffmpeg, from a file they chose; listeners receive Opus frames.
 * Passwords are stored as Argon2 hashes.
 * The systemd unit runs the server as its own user with access to nothing
   but its data folder.
@@ -211,13 +229,19 @@ people you know, not as a hardened public service.
     make test
 
 starts a scratch server and tracker on spare ports, runs about a hundred
-end-to-end checks against them (logins, permissions, rooms, voice relay,
+end-to-end checks against them (logins, permissions, rooms, voice and music
+relay, emoji and sounds,
 transfers with resume, path escapes, folder rules, bans, registration, left
 messages, the tracker), then throws thousands of random and malformed
 requests at the server and checks that it is still answering.
 
 ## Not there yet
 
+* Music and sounds, like voice, were tested with generated tones through
+  ALSA test devices, not yet with real speakers and real albums. Music is
+  sent at 96 kbit/s; there is no volume control beyond your mixer.
+* Emoji are drawn at 16 pixels; text in the terminal client shows their
+  names instead.
 * Voice was tested with synthetic audio through ALSA test devices, not yet
   with real microphones and speakers on a busy server.
 * Voice travels over the same connection as everything else, which is

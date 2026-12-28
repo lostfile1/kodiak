@@ -24,6 +24,8 @@ pub const T_CHAT_HISTORY: u16 = 0x17;
 pub const T_MAIL_SEND: u16 = 0x18;
 pub const T_MEMBER_LIST: u16 = 0x19;
 pub const T_ROOM_TOPIC: u16 = 0x1a;
+pub const T_MUSIC: u16 = 0x1b;
+pub const T_MUSIC_INFO: u16 = 0x1c;
 pub const T_FILE_LIST: u16 = 0x20;
 pub const T_FILE_DOWNLOAD: u16 = 0x21;
 pub const T_FILE_UPLOAD: u16 = 0x22;
@@ -49,6 +51,9 @@ pub const T_ACCT_LIST: u16 = 0x70;
 pub const T_ACCT_SET: u16 = 0x71;
 pub const T_ACCT_DELETE: u16 = 0x72;
 pub const T_PING: u16 = 0x7f;
+pub const T_ASSET_LIST: u16 = 0x80;
+pub const T_ASSET_GET: u16 = 0x81;
+pub const T_ASSET_SET: u16 = 0x82;
 pub const T_OK: u16 = 0x8000;
 pub const T_ERROR: u16 = 0xffff;
 
@@ -69,6 +74,9 @@ pub const E_ROOM_CLOSED: u16 = 0x10d;
 pub const E_VOICE: u16 = 0x10e;
 pub const E_MAIL: u16 = 0x10f;
 pub const E_ROOM_TOPIC: u16 = 0x110;
+pub const E_ASSET_CHANGE: u16 = 0x111;
+pub const E_MUSIC: u16 = 0x112;
+pub const E_MUSIC_INFO: u16 = 0x113;
 
 // Fields.
 pub const F_TEXT: u16 = 1;
@@ -109,6 +117,14 @@ pub const F_NEW_PASSWORD: u16 = 35;
 pub const F_AUDIO: u16 = 36;
 pub const F_LINE: u16 = 37;
 pub const F_BAN: u16 = 38;
+pub const F_KIND: u16 = 39;
+pub const F_DATA: u16 = 40;
+pub const F_ASSET: u16 = 41;
+
+/// Server-wide extras an administrator uploads.
+pub const KIND_EMOJI: u8 = 1; // 32x32 RGBA, like a profile picture
+pub const KIND_SOUND: u8 = 2; // 16 kHz mono signed 16-bit samples, at most four seconds
+pub const SOUND_MAX_BYTES: usize = 16000 * 2 * 4;
 
 /// Set in a ROOM blob's member count when the room needs a password, and
 /// in an ACCOUNT blob's permissions when the account awaits approval.

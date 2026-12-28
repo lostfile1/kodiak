@@ -55,6 +55,8 @@ struct Config {
     allow_pictures: bool,
     /// Let users talk in rooms.
     allow_voice: bool,
+    /// Let users play music into rooms.
+    allow_music: bool,
     /// Lines of main-chat history kept for people who join later (0 = none).
     history_lines: usize,
     /// "closed", "open" (anyone may create an account) or "approval"
@@ -136,6 +138,7 @@ impl Default for Config {
             tracker_port: 10701,
             allow_pictures: true,
             allow_voice: true,
+            allow_music: true,
             history_lines: 100,
             registration: "closed".into(),
             upload_quota_mb: 0,
@@ -174,6 +177,8 @@ struct Session {
     perms: u32,
     tx: mpsc::Sender<Arc<Vec<u8>>>,
     kick: Arc<Notify>,
+    /// When this user last set off a sound in chat.
+    last_sound: Option<Instant>,
 }
 
 struct Room {
@@ -182,6 +187,51 @@ struct Room {
     password: Option<String>,
     topic: String,
     history: VecDeque<Line>,
+    /// Who is playing music here and what; one person at a time.
+    music: Option<(u32, String)>,
+    music_seen: Instant,
+}
+
+fn asset_blob(kind: u8, name: &str, time: u64) -> Vec<u8> {
+    let mut b = vec![kind];
+    b.extend_from_slice(&time.to_be_bytes());
+    b.extend_from_slice(name.as_bytes());
+    b
+}
+
+fn asset_dir(kind: u8) -> (&'static str, &'static str) {
+    if kind == KIND_EMOJI { ("emoji", "rgba") } else { ("sounds", "pcm") }
+}
+
+fn valid_asset_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 24 && n.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Emoji and sounds live as plain files in the data folder.
+/// (kind, name) -> (when it was added, its bytes)
+type Assets = HashMap<(u8, String), (u64, Arc<Vec<u8>>)>;
+
+fn load_assets(dir: &Path) -> Assets {
+    let mut out = HashMap::new();
+    for kind in [KIND_EMOJI, KIND_SOUND] {
+        let (sub, ext) = asset_dir(kind);
+        let Ok(rd) = std::fs::read_dir(dir.join(sub)) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let (Some(stem), Some(x)) = (p.file_stem().and_then(|s| s.to_str()), p.extension().and_then(|s| s.to_str())) else { continue };
+            let Ok(data) = std::fs::read(&p) else { continue };
+            let ok = match kind {
+                KIND_EMOJI => data.len() == AVATAR_BYTES,
+                _ => !data.is_empty() && data.len() & 1 == 0 && data.len() <= SOUND_MAX_BYTES,
+            };
+            if x != ext || !valid_asset_name(stem) || !ok {
+                continue;
+            }
+            let time = p.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            out.insert((kind, stem.to_string()), (time, Arc::new(data)));
+        }
+    }
+    out
 }
 
 fn room_blob(id: u32, r: &Room) -> Vec<u8> {
@@ -224,6 +274,7 @@ struct Inner {
     usage: HashMap<String, u64>,
     comments: HashMap<String, String>,
     regs: HashMap<IpAddr, (u32, Instant)>,
+    assets: Assets,
     rooms: HashMap<u32, Room>,
     next_room: u32,
     /// Recent failed logins, per address and account name.
@@ -356,6 +407,11 @@ impl State {
             inner.rooms.remove(&room);
             State::broadcast(inner, &Msg::new(E_ROOM_CLOSED, 0).u32(F_ROOM_ID, room), None, 0);
         } else {
+            if r.music.as_ref().map(|m| m.0) == Some(user) {
+                r.music = None;
+                let members = r.members.clone();
+                State::send_to(inner, &Msg::new(E_MUSIC_INFO, 0).u32(F_ROOM_ID, room).u32(F_USER_ID, user).str(F_TEXT, ""), &members);
+            }
             let r = &inner.rooms[&room];
             State::send_to(inner, &Msg::new(E_ROOM_LEAVE, 0).u32(F_ROOM_ID, room).u32(F_USER_ID, user), &r.members);
             State::broadcast(inner, &Msg::new(E_ROOM_CHANGE, 0).bytes(F_ROOM, room_blob(room, r)), None, 0);
@@ -577,7 +633,7 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
             g.next_id += 1;
             let id = g.next_id;
             nick = unique_nick(&g, id, &login, nick);
-            let s = Session { login: login.clone(), ip: addr.ip(), nick: nick.clone(), icon, avatar: avatar.clone(), perms, tx: tx.clone(), kick: kick.clone() };
+            let s = Session { login: login.clone(), ip: addr.ip(), nick: nick.clone(), icon, avatar: avatar.clone(), perms, tx: tx.clone(), kick: kick.clone(), last_sound: None };
             let ev = Msg::new(E_USER_JOIN, 0).bytes(F_USER, user_blob(id, &s));
             State::broadcast(&g, &ev, None, 0);
             g.users.insert(id, s);
@@ -633,16 +689,17 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
                 _ => break,
             },
         };
-        if frame.ty == T_VOICE {
-            // Voice is fire-and-forget: no reply, and it is dropped rather
+        if frame.ty == T_VOICE || frame.ty == T_MUSIC {
+            // Sound is fire-and-forget: no reply, and it is dropped rather
             // than queued when the sender floods or a listener falls behind.
             if voice_window.elapsed() > Duration::from_secs(1) {
                 voice_window = Instant::now();
                 voice_count = 0;
             }
             voice_count += 1;
-            if st.cfg.allow_voice && voice_count <= 80 {
-                relay_voice(&st, id, &frame);
+            let allowed = if frame.ty == T_VOICE { st.cfg.allow_voice } else { st.cfg.allow_music };
+            if allowed && voice_count <= 140 {
+                relay_audio(&st, id, &frame);
             }
             continue;
         }
@@ -671,17 +728,27 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
     st.log(&mut g, format!("{nick} left"));
 }
 
-fn relay_voice(st: &Arc<State>, id: u32, m: &Msg) {
+fn relay_audio(st: &Arc<State>, id: u32, m: &Msg) {
     let (Some(room), Some(audio)) = (m.get_u32(F_ROOM_ID), m.get(F_AUDIO)) else { return };
     if audio.is_empty() || audio.len() > 1500 {
         return;
     }
-    let g = st.inner.lock().unwrap();
-    let Some(r) = g.rooms.get(&room) else { return };
+    let music = m.ty == T_MUSIC;
+    let mut g = st.inner.lock().unwrap();
+    let Some(r) = g.rooms.get_mut(&room) else { return };
     if !r.members.contains(&id) {
         return;
     }
-    let data = Arc::new(Msg::new(E_VOICE, 0).u32(F_ROOM_ID, room).u32(F_USER_ID, id).bytes(F_AUDIO, audio.to_vec()).encode());
+    if music {
+        // only the person who announced a track may send music
+        if r.music.as_ref().map(|x| x.0) != Some(id) {
+            return;
+        }
+        r.music_seen = Instant::now();
+    }
+    let ev = if music { E_MUSIC } else { E_VOICE };
+    let data = Arc::new(Msg::new(ev, 0).u32(F_ROOM_ID, room).u32(F_USER_ID, id).bytes(F_AUDIO, audio.to_vec()).encode());
+    let r = &g.rooms[&room];
     for u in r.members.iter().filter(|u| **u != id) {
         if let Some(s) = g.users.get(u) {
             if s.tx.capacity() > 128 {
@@ -780,7 +847,17 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             let mut g = st.inner.lock().unwrap();
             let nick = g.users.get(&id).map(|s| s.nick.clone()).unwrap_or_default();
             let line = Line { time: now(), emote, nick: nick.clone(), text: text.clone() };
-            let ev = Msg::new(E_CHAT, 0).u32(F_USER_ID, id).str(F_NICK, &nick).str(F_TEXT, &text).u8(F_EMOTE, emote as u8).u64(F_TIME, line.time);
+            let mut ev = Msg::new(E_CHAT, 0).u32(F_USER_ID, id).str(F_NICK, &nick).str(F_TEXT, &text).u8(F_EMOTE, emote as u8).u64(F_TIME, line.time);
+            if let Some(sound) = m.get_str(F_NAME) {
+                // one of the server's sounds, at most every five seconds per person
+                let known = g.assets.contains_key(&(KIND_SOUND, sound.to_string()));
+                if let Some(s) = g.users.get_mut(&id) {
+                    if known && s.last_sound.map(|t| t.elapsed() > Duration::from_secs(5)).unwrap_or(true) {
+                        s.last_sound = Some(Instant::now());
+                        ev = ev.str(F_NAME, sound);
+                    }
+                }
+            }
             if room == 0 {
                 State::broadcast(&g, &ev, None, 0);
                 if st.cfg.history_lines > 0 {
@@ -834,6 +911,96 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             }
             let ev = Msg::new(E_ROOM_TOPIC, 0).u32(F_ROOM_ID, rid).str(F_TEXT, &topic).str(F_NICK, &nick);
             State::send_to(&g, &ev, &g.rooms[&rid].members);
+            Ok(ok)
+        }
+
+        T_MUSIC_INFO => {
+            if !st.cfg.allow_music {
+                return deny("play music on this server");
+            }
+            let rid = m.get_u32(F_ROOM_ID).unwrap_or(0);
+            let title = clean_line(m.get_str(F_TEXT).unwrap_or(""), 120);
+            let mut g = st.inner.lock().unwrap();
+            let other = match g.rooms.get(&rid) {
+                Some(r) if r.members.contains(&id) => r.music.as_ref().filter(|x| x.0 != id && r.music_seen.elapsed() < Duration::from_secs(15)).map(|x| x.0),
+                _ => return Err((ERR_DENIED, "You are not in that room.".into())),
+            };
+            if let Some(dj) = other {
+                if title.is_empty() {
+                    return Ok(ok); // nothing of ours to stop
+                }
+                let who = g.users.get(&dj).map(|s| s.nick.clone()).unwrap_or_default();
+                return Err((ERR_EXISTS, format!("{who} is already playing music in this room.")));
+            }
+            let r = g.rooms.get_mut(&rid).unwrap();
+            r.music = if title.is_empty() { None } else { Some((id, title.clone())) };
+            r.music_seen = Instant::now();
+            let ev = Msg::new(E_MUSIC_INFO, 0).u32(F_ROOM_ID, rid).u32(F_USER_ID, id).str(F_TEXT, &title);
+            State::send_to(&g, &ev, &g.rooms[&rid].members);
+            Ok(ok)
+        }
+
+        T_ASSET_LIST => {
+            let want = m.get(F_KIND).and_then(|k| k.first().copied());
+            let g = st.inner.lock().unwrap();
+            let mut keys: Vec<_> = g.assets.keys().filter(|k| want.map(|w| w == k.0).unwrap_or(true)).collect();
+            keys.sort();
+            let mut r = ok;
+            for k in keys {
+                r = r.bytes(F_ASSET, asset_blob(k.0, &k.1, g.assets[k].0));
+            }
+            Ok(r)
+        }
+
+        T_ASSET_GET => {
+            let kind = m.get(F_KIND).and_then(|k| k.first().copied()).unwrap_or(0);
+            let name = m.get_str(F_NAME).unwrap_or("").to_string();
+            let g = st.inner.lock().unwrap();
+            match g.assets.get(&(kind, name.clone())) {
+                Some((_, data)) => Ok(ok.u8(F_KIND, kind).str(F_NAME, &name).bytes(F_DATA, data.as_ref().clone())),
+                None => Err((ERR_NOT_FOUND, "That is no longer on the server.".into())),
+            }
+        }
+
+        T_ASSET_SET => {
+            if !can(P_ACCOUNTS) {
+                return deny("change the server's emoji and sounds");
+            }
+            let kind = m.get(F_KIND).and_then(|k| k.first().copied()).unwrap_or(0);
+            let name = m.get_str(F_NAME).unwrap_or("").to_string();
+            let data = m.get(F_DATA).unwrap_or(&[]);
+            if !(kind == KIND_EMOJI || kind == KIND_SOUND) || !valid_asset_name(&name) {
+                return bad("Names use lower-case letters, digits and underscore, 24 at most.");
+            }
+            let fits = match kind {
+                KIND_EMOJI => data.len() == AVATAR_BYTES,
+                _ => data.len() & 1 == 0 && data.len() >= 320 && data.len() <= SOUND_MAX_BYTES,
+            };
+            if !data.is_empty() && !fits {
+                return bad(if kind == KIND_EMOJI { "An emoji must be 32 by 32 pixels." } else { "A sound may be at most four seconds long." });
+            }
+            let (sub, ext) = asset_dir(kind);
+            let file = st.dir.join(sub).join(format!("{name}.{ext}"));
+            let mut g = st.inner.lock().unwrap();
+            let key = (kind, name.clone());
+            if data.is_empty() {
+                if g.assets.remove(&key).is_none() {
+                    return Err((ERR_NOT_FOUND, "That is already gone.".into()));
+                }
+                let _ = std::fs::remove_file(&file);
+            } else {
+                let limit = if kind == KIND_EMOJI { 200 } else { 50 };
+                if !g.assets.contains_key(&key) && g.assets.keys().filter(|k| k.0 == kind).count() >= limit {
+                    return Err((ERR_FULL, "The server already has as many of those as it can hold.".into()));
+                }
+                let _ = std::fs::create_dir_all(st.dir.join(sub));
+                std::fs::write(&file, data).map_err(|e| (ERR_INTERNAL, format!("Could not save it: {e}")))?;
+                g.assets.insert(key, (now(), Arc::new(data.to_vec())));
+            }
+            let ev = Msg::new(E_ASSET_CHANGE, 0).u8(F_KIND, kind).str(F_NAME, &name).u32(F_COUNT, !data.is_empty() as u32).u64(F_TIME, now());
+            State::broadcast(&g, &ev, None, 0);
+            let what = if kind == KIND_EMOJI { "emoji" } else { "sound" };
+            st.log(&mut g, format!("{author} {} the {what} {name}", if data.is_empty() { "removed" } else { "added" }));
             Ok(ok)
         }
 
@@ -933,7 +1100,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             g.next_room += 1;
             let rid = g.next_room;
             let password = m.get_str(F_PASSWORD).filter(|p| !p.is_empty()).map(|p| p.chars().take(64).collect::<String>());
-            let room = Room { name, members: vec![id], password, topic: String::new(), history: VecDeque::new() };
+            let room = Room { name, members: vec![id], password, topic: String::new(), history: VecDeque::new(), music: None, music_seen: Instant::now() };
             State::broadcast(&g, &Msg::new(E_ROOM_CHANGE, 0).bytes(F_ROOM, room_blob(rid, &room)), None, 0);
             g.rooms.insert(rid, room);
             Ok(ok.u32(F_ROOM_ID, rid))
@@ -967,6 +1134,9 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 State::broadcast(&g, &Msg::new(E_ROOM_CHANGE, 0).bytes(F_ROOM, room_blob(rid, r)), None, 0);
             }
             let mut rep = ok.u32(F_ROOM_ID, rid).str(F_NAME, &r.name).str(F_TEXT, &r.topic);
+            if let Some((dj, title)) = &r.music {
+                rep = rep.str(F_SUBJECT, title).u32(F_PARENT_ID, *dj); // what is playing, and who is playing it
+            }
             for u in &r.members {
                 rep = rep.u32(F_USER_ID, *u);
             }
@@ -1782,6 +1952,7 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
         bans: load_json(&dir.join("bans.json")),
         usage: load_json(&dir.join("usage.json")),
         comments: load_json(&dir.join("comments.json")),
+        assets: load_assets(&dir),
         ..Default::default()
     };
     let st = Arc::new(State { root: dir.join("files").canonicalize()?, dir, cfg: cfg.clone(), inner: Mutex::new(inner) });

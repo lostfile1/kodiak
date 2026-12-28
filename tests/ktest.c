@@ -272,6 +272,54 @@ int main(int argc, char **argv)
     CHECK(!call(g, &b, 94, &st2, &m2) && m2.type == T_ERROR, "guest may not describe files");
     msg_begin(&b, T_FILE_DELETE, 95); msg_str(&b, F_PATH, "Findme Folder"); call(a, &b, 95, &st, &m);
 
+    /* emoji and sounds */
+    { uint8_t px[AVATAR_BYTES], pcm[3200]; size_t l = 0; const uint8_t *d;
+      for (int i = 0; i < AVATAR_BYTES; i++) px[i] = (uint8_t)(i * 3);
+      for (int i = 0; i < 3200; i++) pcm[i] = (uint8_t)(i * 5);
+      msg_begin(&b, T_ASSET_SET, 130); msg_u8(&b, F_KIND, KIND_EMOJI); msg_str(&b, F_NAME, "ktest_emoji"); msg_put(&b, F_DATA, px, AVATAR_BYTES);
+      CHECK(!call(g, &b, 130, &st2, &m2) && m2.type == T_ERROR, "guest may not add emoji");
+      msg_begin(&b, T_ASSET_SET, 131); msg_u8(&b, F_KIND, KIND_EMOJI); msg_str(&b, F_NAME, "Bad Name!"); msg_put(&b, F_DATA, px, AVATAR_BYTES);
+      CHECK(!call(a, &b, 131, &st, &m) && m.type == T_ERROR, "odd emoji names are refused");
+      msg_begin(&b, T_ASSET_SET, 132); msg_u8(&b, F_KIND, KIND_EMOJI); msg_str(&b, F_NAME, "ktest_emoji"); msg_put(&b, F_DATA, px, AVATAR_BYTES);
+      CHECK(!call(a, &b, 132, &st, &m) && m.type == (T_ASSET_SET | T_OK), "admin adds an emoji");
+      CHECK(!wait_event(g, E_ASSET_CHANGE, &st2, &m2), "everyone is told about it");
+      msg_begin(&b, T_ASSET_GET, 133); msg_u8(&b, F_KIND, KIND_EMOJI); msg_str(&b, F_NAME, "ktest_emoji");
+      CHECK(!call(g, &b, 133, &st2, &m2) && (d = msg_get(&m2, F_DATA, &l)) && l == AVATAR_BYTES && !memcmp(d, px, l), "and can fetch it intact");
+      msg_begin(&b, T_ASSET_SET, 134); msg_u8(&b, F_KIND, KIND_SOUND); msg_str(&b, F_NAME, "ktest_beep"); msg_put(&b, F_DATA, pcm, 3200);
+      CHECK(!call(a, &b, 134, &st, &m) && m.type == (T_ASSET_SET | T_OK), "admin adds a sound");
+      msg_begin(&b, T_ASSET_LIST, 135);
+      n = 0; if (!call(g, &b, 135, &st2, &m2)) { size_t pos = 0, l2; uint16_t id; const uint8_t *e2; while (msg_next(&m2, &pos, &id, &e2, &l2)) n += id == F_ASSET; }
+      CHECK(n >= 2, "the list shows both");
+      msg_begin(&b, T_CHAT_SEND, 136); msg_str(&b, F_TEXT, "plays a sound"); msg_u8(&b, F_EMOTE, 1); msg_str(&b, F_NAME, "ktest_beep");
+      call(a, &b, 136, &st, &m);
+      t = NULL; CHECK(!wait_event(g, E_CHAT, &st2, &m2) && (t = msg_dup_str(&m2, F_NAME)) && !strcmp(t, "ktest_beep"), "a chat line can set off a sound"); free(t);
+      msg_begin(&b, T_CHAT_SEND, 137); msg_str(&b, F_TEXT, "again"); msg_str(&b, F_NAME, "ktest_beep");
+      call(a, &b, 137, &st, &m);
+      CHECK(!wait_event(g, E_CHAT, &st2, &m2) && !msg_get(&m2, F_NAME, NULL), "but not twice within five seconds");
+      msg_begin(&b, T_ASSET_SET, 138); msg_u8(&b, F_KIND, KIND_EMOJI); msg_str(&b, F_NAME, "ktest_emoji"); call(a, &b, 138, &st, &m);
+      msg_begin(&b, T_ASSET_SET, 139); msg_u8(&b, F_KIND, KIND_SOUND); msg_str(&b, F_NAME, "ktest_beep"); call(a, &b, 139, &st, &m);
+      msg_begin(&b, T_ASSET_GET, 140); msg_u8(&b, F_KIND, KIND_EMOJI); msg_str(&b, F_NAME, "ktest_emoji");
+      CHECK(!call(g, &b, 140, &st2, &m2) && m2.type == T_ERROR, "removed emoji are gone"); }
+
+    /* music in a room: one person plays, the others hear it */
+    msg_begin(&b, T_ROOM_CREATE, 141); msg_str(&b, F_NAME, "Music Test");
+    CHECK(!call(a, &b, 141, &st, &m) && msg_get_u32(&m, F_ROOM_ID, &v), "room for music");
+    rid = v;
+    msg_begin(&b, T_ROOM_JOIN, 142); msg_u32(&b, F_ROOM_ID, rid); call(g, &b, 142, &st2, &m2);
+    msg_begin(&b, T_MUSIC, 0); msg_u32(&b, F_ROOM_ID, rid); msg_put(&b, F_AUDIO, "\x09\x08\x07", 3); msg_end(&b); conn_send(a, &b);
+    msg_begin(&b, T_MUSIC_INFO, 143); msg_u32(&b, F_ROOM_ID, rid); msg_str(&b, F_TEXT, "Test Track");
+    CHECK(!call(a, &b, 143, &st, &m) && m.type == (T_MUSIC_INFO | T_OK), "announce a track");
+    t = NULL; CHECK(!wait_event(g, E_MUSIC_INFO, &st2, &m2) && (t = msg_dup_str(&m2, F_TEXT)) && !strcmp(t, "Test Track"), "the room sees what is playing"); free(t);
+    msg_begin(&b, T_MUSIC_INFO, 144); msg_u32(&b, F_ROOM_ID, rid); msg_str(&b, F_TEXT, "Mine instead");
+    CHECK(!call(g, &b, 144, &st2, &m2) && m2.type == T_ERROR, "one person plays at a time");
+    msg_begin(&b, T_MUSIC, 0); msg_u32(&b, F_ROOM_ID, rid); msg_put(&b, F_AUDIO, "\x05\x06\x07\x08", 4); msg_end(&b); conn_send(a, &b);
+    { size_t l = 0; const uint8_t *d;
+      CHECK(!wait_event(g, E_MUSIC, &st2, &m2) && (d = msg_get(&m2, F_AUDIO, &l)) && l == 4 && !memcmp(d, "\x05\x06\x07\x08", 4),
+            "music reaches the room, and only once a track was announced"); }
+    msg_begin(&b, T_ROOM_LEAVE, 145); msg_u32(&b, F_ROOM_ID, rid); call(a, &b, 145, &st, &m);
+    t = NULL; CHECK(!wait_event(g, E_MUSIC_INFO, &st2, &m2) && (t = msg_dup_str(&m2, F_TEXT)) && !*t, "music stops when the player leaves"); free(t);
+    msg_begin(&b, T_ROOM_LEAVE, 146); msg_u32(&b, F_ROOM_ID, rid); call(g, &b, 146, &st2, &m2);
+
     /* members, messages for people who are away, own password */
     msg_begin(&b, T_ACCT_SET, 100); msg_str(&b, F_LOGIN, "ktest-away"); msg_str(&b, F_PASSWORD, "away-pass-1234"); msg_u32(&b, F_PERMS, P_USER);
     call(a, &b, 100, &st, &m);
