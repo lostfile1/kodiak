@@ -9,11 +9,12 @@ LIBS     = $(shell pkg-config --libs WINGs wmlib openssl) -lXext -lpthread -lm
 ifeq ($(shell pkg-config --exists opus alsa && echo yes),yes)
 CFLAGS  += -DHAVE_VOICE $(shell pkg-config --cflags opus alsa)
 LIBS    += $(shell pkg-config --libs opus alsa)
+RADIO    = kodiak-dj
 else
 $(info note: building without voice chat (install libopus-dev and libasound2-dev to get it))
 endif
 
-all: kodiak kodiak-cli
+all: kodiak kodiak-cli $(RADIO)
 
 kodiak: main.o knet.o voice.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
@@ -22,14 +23,19 @@ kodiak: main.o knet.o voice.o
 kodiak-cli: cli.c knet.c knet.h
 	$(CC) -O2 -Wall -Wextra -std=gnu11 $(shell pkg-config --cflags openssl) -o $@ cli.c knet.c $(shell pkg-config --libs openssl) -lpthread
 
+# the room radio needs sound support (Opus) but no X and no sound card
+kodiak-dj: dj.c knet.c voice.c knet.h voice.h
+	$(CC) -O2 -Wall -Wextra -std=gnu11 -DHAVE_VOICE $(shell pkg-config --cflags openssl opus alsa) -o $@ dj.c knet.c voice.c $(shell pkg-config --libs openssl opus alsa) -lpthread -lm
+
 main.o knet.o voice.o: knet.h voice.h
 main.o: comfort.inc social.inc
 
 install: all
 	install -Dm755 kodiak $(DESTDIR)$(PREFIX)/bin/kodiak
 	install -Dm755 kodiak-cli $(DESTDIR)$(PREFIX)/bin/kodiak-cli
+	[ ! -x kodiak-dj ] || install -Dm755 kodiak-dj $(DESTDIR)$(PREFIX)/bin/kodiak-dj
 
 clean:
-	rm -f kodiak kodiak-cli *.o
+	rm -f kodiak kodiak-cli kodiak-dj *.o
 
 .PHONY: all install clean

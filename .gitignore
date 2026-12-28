@@ -6,3 +6,4 @@ tests/ktest
 tests/kfuzz
 client/kodiak-cli
 packaging/out/
+client/kodiak-dj

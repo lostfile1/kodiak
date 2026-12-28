@@ -15,7 +15,8 @@ not talk to original KDX servers or clients.
 |---|---|---|
 | `kodiakd`, the server and tracker | `server/` | Rust (tokio, rustls) |
 | `kodiak`, the Window Maker client | `client/` | C, WINGs, libWMaker, OpenSSL, Opus, ALSA |
-| `kodiak-cli`, the terminal client | `client/cli.c` | C, OpenSSL |
+| `kodiak-cli`, the terminal client and bot | `client/cli.c` | C, OpenSSL |
+| `kodiak-dj`, a radio for a room | `client/dj.c` | C, OpenSSL, Opus |
 | `wmkodiak`, the dockapp | `dockapp/` | C, plain Xlib |
 | Protocol specification | `doc/PROTOCOL.md` | |
 | Tests | `tests/` | C, shell |
@@ -35,7 +36,8 @@ Each part also builds alone (`make server`, `make client`, `make dockapp`), so
 a machine that only runs the server needs nothing from X. Without
 `libopus-dev` and `libasound2-dev` the client still builds, just without
 voice, music and sounds. Playing music into a room (not listening to it) also
-needs `ffmpeg` installed, as do sounds added from anything but WAV files.
+needs `ffmpeg` installed, as do sounds added from anything but WAV files and
+the room radio.
 
 `make deb` builds two Debian packages in `packaging/out/`: `kodiak` (both
 clients and the dockapp) and `kodiakd` (the server with a systemd unit).
@@ -64,7 +66,10 @@ From the Debian package the server runs as a service instead:
 | `port`, `bind` | 10700, all addresses | where to listen |
 | `allow_guest` | true | let people in without an account |
 | `registration` | `"closed"` | `"open"`: anyone may create an account; `"approval"`: new accounts wait for an administrator |
-| `allow_pictures`, `allow_voice`, `allow_music` | true | profile pictures, voice in rooms, music in rooms |
+| `allow_pictures`, `allow_chat_pictures`, `allow_voice`, `allow_music` | true | profile pictures, pictures in chat, voice, music in rooms |
+| `welcome` | empty | welcome text or rules, shown in a window when someone connects |
+| `require_agreement` | false | nobody can do anything until they have accepted the welcome text |
+| `download_kbps`, `upload_kbps` | 0 (none) | speed limit for each transfer, in kB/s |
 | `history_lines` | 100 | main-chat lines shown to people who join later |
 | `max_upload_bytes` | 8 GB | largest single upload |
 | `upload_quota_mb` | 0 (none) | megabytes each account may upload in total |
@@ -79,6 +84,10 @@ Special folders go at the end of the file:
     [[folders]]
     path = "Library"
     mode = "readonly"     # nobody but administrators can add or change anything
+
+    [[folders]]
+    path = "Scratch"
+    expire_days = 14      # files here are deleted two weeks after they arrived
 
 "Administrator" for files means an account that may delete files.
 
@@ -95,6 +104,12 @@ Once you have one administrator, the rest is done from the client's
   yourself out. The Bans window lifts them.
 * **Server Log**: who joined and left, uploads, downloads, deletions, bans
   and account changes. It is also written to `server.log`.
+* **Server Settings**: the settings above that make sense to change while
+  the server runs (name, welcome text, registration, what is allowed,
+  limits). Select one, change it, press Set; double-click a yes-or-no line
+  to switch it. Changes apply at once and are written to `config.toml`
+  (comments in that file are not kept). The address, port, trackers and
+  folder rules are still set in the file.
 
 The command line still works while the server is stopped: `kodiakd user list
 | add NAME [--admin] [--perms N] | passwd NAME | perms NAME N | del NAME`.
@@ -168,6 +183,37 @@ entry as `"host:port#FINGERPRINT"`.
   Transfers run two at a time and resume when restarted.
 * **News**: threaded posts with replies.
 * **Change Password** (Server menu).
+* **Pictures and links in chat**: `/pic` (or Send Picture in the Chat
+  menu, or dropping a picture file on a chat) shows a small picture, up to
+  240 by 180, to everyone there; double-click it for a bigger view. Web
+  addresses are underlined with a little arrow after them: double-click the
+  arrow to open the page in your browser.
+* **Calls**: tick **Call** in a private message window. When the other
+  person ticks theirs too, you hear each other; until then they are only
+  told you are calling.
+* **Polls**: `/poll Lunch? | Pizza | Curry | Soup` in the main chat or a
+  room, `/vote 2` to vote, `/endpoll` to close it; or Poll in the Chat menu
+  for a window with the choices and counts.
+* **Typing**: a window's title shows who is typing there.
+* **Away**: Away in the Chat menu, or `/away`. Kodiak also marks you away
+  by itself after ten minutes without a key or click in its windows, and
+  back when you return.
+* **User Info** and **Ignore User** (Chat menu, for the person selected in
+  the list): when they connected, the line they wrote about themselves,
+  and a way to hide everything they say, send and play from you.
+* **Preferences** (in the menu): reconnect by itself, chat logs, the away
+  timer, your "about me" line, how loud voice, music and sound effects are,
+  push to talk and its key, and a dark chat with larger text.
+* **Reconnecting**: when the connection drops, Kodiak tries again every
+  so often and goes back into the rooms you were in. Disconnect in the
+  Server menu stops it. Your password is kept in memory for this, never on
+  disk.
+* **Chat logs**: what is said is appended to plain text files, one per
+  server and conversation, in `~/.local/share/kodiak/logs`. Search Chat
+  Logs in the Chat menu looks through all of them. Untick "Keep chat logs"
+  in Preferences if you would rather not have them.
+* **Dropping files**: drop files or folders from a file manager on the
+  file list to upload them into the folder being shown.
 
 Bookmarks, your nickname, the download folder and known server fingerprints
 are kept the Window Maker way, in `~/GNUstep/Defaults/Kodiak`. Passwords are
@@ -179,9 +225,48 @@ never saved.
     kodiak-cli -l yourname my.server.example
 
 The same server from an SSH session: chat, rooms, private messages, files,
-news and left messages. `/help` lists the commands. It has no sound and no
-pictures; it says what is being played in a room, and shows emoji as their
-`:name:`.
+news, polls and left messages. `/help` lists the commands. It has no sound
+and no pictures; it says what is being played in a room, and shows emoji as
+their `:name:`.
+
+### Bots and scripts
+
+`kodiak-cli --bot` turns the terminal client into something a program can
+drive. Everything that happens is printed one event to a line, with tabs
+between the fields, and every line read from standard input is said in
+chat (or run, if it is a `/command`):
+
+    chat   main   Ana   anyone seen the new build?
+    pm     Ana    are you a robot
+    join   Ben
+    poll   open   Ana   Lunch?   Pizza=2   Curry=1
+
+The kinds are `connected`, `chat` and `emote` (then `main` or `room`, who,
+text), `pm`, `mail`, `join`, `leave`, `nick`, `roomjoin`, `roomleave`,
+`topic`, `music`, `picture`, `poll`, `news`, `announce`, `kicked` and
+`lost`. The bot's own lines are not echoed back to it. The password comes
+from `$KODIAK_PASSWORD`; set `KODIAK_ACCEPT=1` for a server that wants its
+welcome text accepted. A whole bot can be a few lines of shell:
+
+    mkfifo say
+    kodiak-cli --bot -n Echo my.server.example < say | while IFS="$(printf '\t')" read -r kind where who text; do
+        [ "$kind" = chat ] && [ "$text" = "!ping" ] && echo "pong, $who"
+    done > say
+
+`extras/kodiak-mqtt.sh` is a ready-made one: it publishes the main chat to
+an MQTT topic and says in chat whatever is published to another, using the
+mosquitto command-line tools.
+
+### A radio for a room
+
+    KODIAK_PASSWORD=... kodiak-dj -l radio -r Lounge --shuffle my.server.example ~/Music
+
+`kodiak-dj` logs in, makes (or joins) the room and plays the music files of
+a folder into it, one after another, for as long as it runs. It needs no
+screen and no sound card, only `ffmpeg`. While nobody else is in the room
+it is silent and idle; anyone in the room can say `!skip`. Give it an
+account that may create rooms (guests usually may not).
+`extras/kodiak-dj.service` runs it under systemd.
 
 ## Window Maker integration
 
@@ -218,6 +303,15 @@ See `extras/window-maker-menu.txt` for root menu entries and docking tips.
 * Nicknames are unique: nobody can appear under a name someone else is
   using, or under an account name that is not theirs.
 * Text from the network is checked before it is drawn, printed or spoken.
+* A picture in chat travels as plain pixels of a checked size: only the
+  sender's own file is ever decoded, on the sender's computer.
+* A link is opened only when you double-click its arrow, and only
+  `http`, `https` and `ftp` addresses are handed to the browser, as a
+  single argument, never through a shell.
+* Voice from one person is played only while your own Call switch for
+  them is ticked.
+* Chat logs and the password kept for reconnecting stay on your computer;
+  the password only in memory.
 * Emoji and sounds are raw pixels and raw samples of a fixed, small size:
   the server stores them without reading them and clients have nothing to
   parse. Music is decoded only on the computer of the person playing it, by
@@ -233,9 +327,10 @@ people you know, not as a hardened public service.
 
     make test
 
-starts a scratch server and tracker on spare ports, runs about a hundred
+starts a scratch server and tracker on spare ports, runs about 150
 end-to-end checks against them (logins, permissions, rooms, voice and music
-relay, emoji and sounds,
+relay, emoji and sounds, away and user info, typing, polls, pictures, the
+welcome text, live settings, speed limits, file expiry,
 transfers with resume, path escapes, folder rules, bans, registration, left
 messages, the tracker), then throws thousands of random and malformed
 requests at the server and checks that it is still answering.
@@ -244,7 +339,15 @@ requests at the server and checks that it is still answering.
 
 * Music and sounds, like voice, were tested with generated tones through
   ALSA test devices, not yet with real speakers and real albums. Music is
-  sent at 96 kbit/s; there is no volume control beyond your mixer.
+  sent at 96 kbit/s.
+* The dark chat and the text size take effect the next time Kodiak starts.
+* Pictures in chat are small previews, not the file: share the file itself
+  through Files. They are not kept in the chat history.
+* The away timer watches Kodiak's own windows, not the whole desktop.
+* The push-to-talk key is taken from the whole desktop while Talk or Call
+  is ticked, so pick one you do not need elsewhere.
+* An older client on a server that requires the welcome text to be
+  accepted cannot do anything there; it needs 0.6.0 or later.
 * Emoji are drawn at 16 pixels; text in the terminal client shows their
   names instead.
 * Voice was tested with synthetic audio through ALSA test devices, not yet
@@ -256,4 +359,5 @@ requests at the server and checks that it is still answering.
 * Permission changes reach a logged-in user the next time they connect.
 * A tracker lists whatever servers announce themselves; it does not check
   that they are reachable.
-* The client's source is one large file; it wants splitting up.
+* The client's source is one large file with two included parts; it wants
+  splitting up properly.

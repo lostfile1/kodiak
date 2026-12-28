@@ -1,0 +1,27 @@
+# A radio for one room of a Kodiak server: copy to /etc/systemd/system/,
+# edit the three marked lines, then:  systemctl enable --now kodiak-dj
+[Unit]
+Description=Kodiak room radio
+After=network-online.target kodiakd.service
+Wants=network-online.target
+
+[Service]
+# the account the radio logs in with, and its password
+Environment=KODIAK_PASSWORD=change-me
+# the account, the room, the server and the folder of music
+# (/usr/bin/kodiak-dj if you installed the Debian package)
+ExecStart=/usr/local/bin/kodiak-dj -l radio -n Radio -r Lounge --shuffle 127.0.0.1 /srv/music
+# run as an ordinary user who can read the music
+User=kodiak
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+# where the radio remembers the server's identity
+Environment=XDG_CONFIG_HOME=/var/lib/kodiak-dj
+StateDirectory=kodiak-dj
+
+[Install]
+WantedBy=multi-user.target

@@ -82,6 +82,18 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 | 0x80 | ASSET_LIST | | ASSET (repeated) |
 | 0x81 | ASSET_GET | KIND, NAME | KIND, NAME, DATA |
 | 0x82 | ASSET_SET | KIND, NAME, DATA (empty to remove) | |
+| 0x90 | TYPING | ROOM_ID (0 = main chat) or USER_ID | none: never answered |
+| 0x91 | POLL_CREATE | ROOM_ID, TEXT (question), NAME (repeated: 2 to 8 choices) | |
+| 0x92 | POLL_VOTE | ROOM_ID, COUNT (the choice, from 0) | |
+| 0x93 | POLL_CLOSE | ROOM_ID | |
+| 0x94 | POLL_GET | ROOM_ID | the poll as in the POLL event, and COUNT (your choice) if you voted; nothing if there is none |
+| 0x95 | PICTURE | ROOM_ID (0 = main chat) or USER_ID, DATA | |
+| 0x96 | BANNER_GET | | TEXT, FLAGS (2 = must be accepted) |
+| 0x97 | AGREE | | |
+| 0x98 | CONFIG_GET | | SETTING (repeated) |
+| 0x99 | CONFIG_SET | NAME, TEXT | |
+| 0x9A | SET_STATUS | FLAGS (1 = away) and/or TEXT (a line about yourself) | |
+| 0x9B | USER_INFO | USER_ID | USER_ID, NICK, TEXT, TIME (connected since), COUNT (seconds since they last wrote), FLAGS, KIND (0 guest, 1 account); LOGIN and HOST for moderators |
 
 LOGIN must be the first frame on a connection. An empty LOGIN (or "guest")
 joins as a guest if the server allows it.
@@ -109,6 +121,9 @@ joins as a guest if the server allows it.
 | 0x111 | ASSET_CHANGE | KIND, NAME, COUNT (1 = added or replaced, 0 = removed), TIME |
 | 0x112 | MUSIC | ROOM_ID, USER_ID, AUDIO (sent to the room's other members) |
 | 0x113 | MUSIC_INFO | ROOM_ID, USER_ID, TEXT (title; empty = the music stopped) |
+| 0x114 | TYPING | USER_ID, and ROOM_ID (0 = main chat) or FLAGS = 1 (to you alone) |
+| 0x115 | POLL | ROOM_ID, USER_ID and NICK (who asked), TEXT, FLAGS (1 = closed), OPTION (repeated) |
+| 0x116 | PICTURE | USER_ID, NICK, TIME, DATA, and ROOM_ID or FLAGS = 1 (to you alone) |
 
 ## Fields
 
@@ -155,6 +170,10 @@ joins as a guest if the server allows it.
 | 39 | KIND | u8: 1 emoji, 2 sound |
 | 40 | DATA | bytes (see "Emoji and sounds") |
 | 41 | ASSET | u8 kind, u64 time last changed, name |
+| 42 | FLAGS | u32, meaning by context (see each message) |
+| 43 | OPTION | u32 votes, then the choice's text |
+| 44 | SETTING | four parts separated by newlines: name, kind, what it does, value (the value may itself contain newlines) |
+| 45 | STATUS | u32 user id, u32 flags (1 = away) |
 
 Error codes: 1 bad request, 2 authentication, 3 denied, 4 not found,
 5 already exists, 6 full, 7 internal.
@@ -217,6 +236,54 @@ convention clients also play sounds named `message`, `mention`, `join`,
 `leave`, `news` and `announce` when those things happen. The server stores
 these files as they arrive and never interprets them. The reference server
 starts with a generated set that includes those six.
+
+## Away, user info, typing
+
+SET_STATUS sets a user's away flag and the line they wrote about themselves
+(kept with their account, if they have one). USER_JOIN and USER_CHANGE
+events carry the flags in FLAGS beside the USER blob, and the USER_LIST
+reply carries one STATUS per user, so that clients which do not know about
+flags still read the blobs. USER_INFO looks one user up.
+
+TYPING is passed on, as a TYPING event, to the main chat, a room's other
+members or one person, at most once a second per sender. Like sound it is
+never answered.
+
+VOICE with a USER_ID and no ROOM_ID is a call with one person: it needs the
+private-message permission and reaches only that user, as a VOICE event
+with FLAGS = 1. Whether to play it is the receiving client's choice.
+
+## Pictures in chat
+
+PICTURE carries DATA of u16 width, u16 height (each 1 to 240) and then
+width x height RGB pixels; the server checks that the length matches and
+passes it on unread as a PICTURE event, to the main chat or a room
+(including the sender) or to one person (not echoed). One picture per
+sender every three seconds; they are not kept in the chat history.
+`allow_chat_pictures = false` turns them off.
+
+## Polls
+
+The main chat (room 0) and each room hold at most one poll. POLL_CREATE
+replaces a closed poll or the asker's own; a moderator can replace anyone's.
+POLL_VOTE records one choice per account (per connection for guests);
+voting again moves the vote. POLL_CLOSE is for the asker or a moderator.
+Every change is sent to the members as a POLL event with the totals.
+
+## Welcome text
+
+If the server has a `welcome` text, the LOGIN reply's FLAGS has bit 1 set,
+and bit 2 if it must be accepted (`require_agreement`). BANNER_GET returns
+the text. Until a session on such a server sends AGREE, every request but
+PING, BANNER_GET and AGREE is refused.
+
+## Settings
+
+CONFIG_GET and CONFIG_SET (manage-accounts permission) read and change the
+settings that can change while the server runs. Each SETTING names its kind
+(`text`, `lines`, `yesno`, `number`, or choices separated by `|`) so a
+client can offer the right editor. The server validates the value, applies
+it and rewrites `config.toml`.
 
 ## Accounts made by their owners
 
