@@ -1,6 +1,7 @@
 //! kodiakd: the Kodiak server. Chat, private messages, file sharing and a
 //! threaded news board over TLS 1.3 with a pinned self-signed certificate.
 mod proto;
+mod sounds;
 
 use proto::*;
 use rand::RngCore;
@@ -1843,7 +1844,29 @@ fn init(dir: &Path) -> Res<Config> {
         write_private(&dir.join("key.der"), &ck.key_pair.serialize_der())?;
         println!("kodiakd: generated a new server certificate");
     }
+    // A server that has never had sounds gets the built-in set. Once the
+    // folder exists it is the administrators' to change: nothing they
+    // remove comes back by itself ("kodiakd sounds" puts back what is missing).
+    if !dir.join("sounds").exists() {
+        let n = install_sounds(dir)?;
+        println!("kodiakd: added {n} default sounds");
+    }
     Ok(cfg)
+}
+
+/// Write each built-in sound that is not already there. Never overwrites.
+fn install_sounds(dir: &Path) -> Res<usize> {
+    let folder = dir.join("sounds");
+    std::fs::create_dir_all(&folder)?;
+    let mut added = 0;
+    for (name, pcm) in sounds::defaults() {
+        let path = folder.join(format!("{name}.pcm"));
+        if !path.exists() {
+            std::fs::write(path, pcm)?;
+            added += 1;
+        }
+    }
+    Ok(added)
 }
 
 fn read_password(prompt: &str) -> Res<String> {
@@ -2242,13 +2265,19 @@ fn main() {
             init(&dir)?;
             user_command(&dir, &args[1..])
         }
+        Some("sounds") => {
+            init(&dir)?;
+            let n = install_sounds(&dir)?;
+            println!("kodiakd: {n} default sounds put back (restart the server to use them)");
+            Ok(())
+        }
         Some("fingerprint") => {
             init(&dir)?;
             println!("{}", fingerprint(&std::fs::read(dir.join("cert.der"))?));
             Ok(())
         }
         _ => {
-            println!("kodiakd {} - Kodiak server\n\nusage: kodiakd [--data DIR] [run | tracker | init | fingerprint | user ...]\n\n  run          start the server (default)\n  tracker      run a server directory instead (port 10701)\n  init         create the data folder and certificate\n  fingerprint  print the certificate fingerprint clients will see\n  user list | add NAME [--admin] [--perms N] | passwd NAME | perms NAME N | del NAME\n\nData folder: --data DIR, or $KODIAK_DATA, or ~/.kodiakd", env!("CARGO_PKG_VERSION"));
+            println!("kodiakd {} - Kodiak server\n\nusage: kodiakd [--data DIR] [run | tracker | init | fingerprint | sounds | user ...]\n\n  run          start the server (default)\n  tracker      run a server directory instead (port 10701)\n  init         create the data folder and certificate\n  fingerprint  print the certificate fingerprint clients will see\n  sounds       put back any of the built-in sounds that were removed\n  user list | add NAME [--admin] [--perms N] | passwd NAME | perms NAME N | del NAME\n\nData folder: --data DIR, or $KODIAK_DATA, or ~/.kodiakd", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
     })();

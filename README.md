@@ -145,7 +145,12 @@ entry as `"host:port#FINGERPRINT"`.
 * **Emoji and Sounds** (in the menu): the server's own emoji, typed as
   `:name:` in any chat, and its short sounds, sent with `/sound name`.
   Administrators add them from any picture or sound file and remove them
-  again. Sounds named `message`, `mention`, `join`, `leave`, `news` or
+  again. A new server starts with 19 sounds of its own: the six event
+  sounds below, and `beep`, `ding`, `tada`, `buzzer`, `coin`, `powerup`,
+  `laser`, `explosion`, `whoosh`, `sad`, `rimshot`, `knock` and `alarm`
+  for `/sound`. The server works them out itself, so they are yours to
+  keep, replace or remove; `kodiakd sounds` puts back any that are missing
+  (also the way to get them on a server set up before 0.5.1). Sounds named `message`, `mention`, `join`, `leave`, `news` or
   `announce` play by themselves when those things happen; untick "Play
   sounds on this computer" for quiet.
 * **Members** (Server menu): everyone with an account. Leave a message for

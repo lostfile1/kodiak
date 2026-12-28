@@ -28,7 +28,7 @@
 #include "knet.h"
 #include "voice.h"
 
-#define KODIAK_VERSION "0.5.0"
+#define KODIAK_VERSION "0.5.1"
 #define PENDING_MAX 4096        /* requests that can be waiting for an answer at once */
 
 enum { TAB_CHAT, TAB_FILES, TAB_NEWS, TAB_XFERS };

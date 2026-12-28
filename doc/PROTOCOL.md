@@ -215,7 +215,8 @@ CHAT_SEND may carry the NAME of a sound: the server passes it on in the CHAT
 event, at most once every 5 seconds per sender, and clients play it. By
 convention clients also play sounds named `message`, `mention`, `join`,
 `leave`, `news` and `announce` when those things happen. The server stores
-these files as they arrive and never interprets them.
+these files as they arrive and never interprets them. The reference server
+starts with a generated set that includes those six.
 
 ## Accounts made by their owners
 
