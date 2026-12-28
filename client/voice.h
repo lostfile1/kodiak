@@ -16,12 +16,14 @@ const char *voice_error(void);
 /* talking */
 int voice_talk(int on);                          /* open or close the microphone; -1 on failure, see voice_error() */
 int voice_talking(void);
+int voice_can_clean(void);                       /* built with noise suppression and echo cancellation */
+void voice_clean(int noise, int echo);           /* what the next voice_talk(1) does to the microphone */
 
 /* frames waiting to be sent: voice from the microphone, music from a file */
 int voice_next_frame(uint8_t *out, int max, int *kind);
 
 /* frames heard from other people */
-void voice_play(uint32_t user, const uint8_t *data, int len);
+void voice_play(uint32_t user, const uint8_t *data, int len, int seq);   /* seq counts frames, -1 when they always arrive in order */
 void music_play(uint32_t user, const uint8_t *data, int len);
 void music_set_muted(int muted);
 void audio_set_volume(int which, int percent);   /* 0 voice, 1 music, 2 sound effects; 100 is as sent */

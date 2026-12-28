@@ -34,24 +34,24 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 
 | Type | Name | Fields | Reply fields |
 |---|---|---|---|
-| 0x01 | LOGIN | VERSION, LOGIN, PASSWORD, NICK, ICON, AVATAR (optional) | VERSION, SERVER_NAME, MOTD, USER_ID, PERMS, NICK (as granted; the server keeps nicknames unique) |
+| 0x01 | LOGIN | VERSION, LOGIN, PASSWORD (or SIGN_KEY and SIGNATURE, see "Key login"), NICK, ICON, AVATAR (optional), PUBKEY (optional) | VERSION, SERVER_NAME, MOTD, USER_ID, PERMS, NICK (as granted; the server keeps nicknames unique) |
 | 0x02 | SET_NICK | NICK, ICON | |
 | 0x03 | USER_LIST | | USER (repeated) |
 | 0x04 | SET_AVATAR | AVATAR (empty to remove) | |
 | 0x05 | AVATAR_GET | USER_ID | USER_ID, AVATAR |
 | 0x06 | REGISTER | LOGIN, PASSWORD | TEXT (first frame on a connection, instead of LOGIN) |
 | 0x07 | PASSWD | PASSWORD (current), NEW_PASSWORD | |
-| 0x10 | CHAT_SEND | TEXT, EMOTE, ROOM_ID (absent or 0 = main chat), NAME (optional: one of the server's sounds to play with it) | |
-| 0x11 | PM_SEND | USER_ID, TEXT | |
+| 0x10 | CHAT_SEND | TEXT, EMOTE, ROOM_ID (absent or 0 = main chat), NAME (optional: one of the server's sounds to play with it), REPLY_TO (optional) | MSG_ID |
+| 0x11 | PM_SEND | USER_ID, and TEXT or SEALED | |
 | 0x12 | ROOM_LIST | | ROOM (repeated) |
 | 0x13 | ROOM_CREATE | NAME, PASSWORD (optional: makes it private) | ROOM_ID |
-| 0x14 | ROOM_JOIN | ROOM_ID, PASSWORD (private rooms) | ROOM_ID, NAME, TEXT (topic), USER_ID (repeated: the members), SUBJECT and PARENT_ID (title and player, when music is playing) |
+| 0x14 | ROOM_JOIN | ROOM_ID, PASSWORD (private rooms) | ROOM_ID, NAME, TEXT (topic), USER_ID (repeated: the members), SUBJECT and PARENT_ID (title and player, when music is playing), COUNT (strokes, when the whiteboard is not empty); a ROOM_INFO event follows |
 | 0x15 | ROOM_LEAVE | ROOM_ID | |
 | 0x16 | VOICE | ROOM_ID, AUDIO | none: voice frames are never answered |
-| 0x17 | CHAT_HISTORY | ROOM_ID (0 = main chat) | ROOM_ID, LINE (repeated) |
+| 0x17 | CHAT_HISTORY | ROOM_ID (0 = main chat) | ROOM_ID, then for each line: LINE, MSG_ID, FLAGS (1 = you wrote it, 2 = edited), and REPLY_TO and QUOTE if it was an answer |
 | 0x18 | MAIL_SEND | LOGIN, TEXT | |
 | 0x19 | MEMBER_LIST | | ACCOUNT (repeated; the number is 1 when online) |
-| 0x1A | ROOM_TOPIC | ROOM_ID, TEXT | |
+| 0x1A | ROOM_TOPIC | ROOM_ID, TEXT (whoever runs the room, or a moderator) | |
 | 0x1B | MUSIC | ROOM_ID, AUDIO | none: music frames are never answered |
 | 0x1C | MUSIC_INFO | ROOM_ID, TEXT (title; empty = stop) | |
 | 0x20 | FILE_LIST | PATH | ENTRY (repeated), TEXT (a note such as "Drop box", when the folder has a rule) |
@@ -93,7 +93,21 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 | 0x98 | CONFIG_GET | | SETTING (repeated) |
 | 0x99 | CONFIG_SET | NAME, TEXT | |
 | 0x9A | SET_STATUS | FLAGS (1 = away) and/or TEXT (a line about yourself) | |
-| 0x9B | USER_INFO | USER_ID | USER_ID, NICK, TEXT, TIME (connected since), COUNT (seconds since they last wrote), FLAGS, KIND (0 guest, 1 account); LOGIN and HOST for moderators |
+| 0x9B | USER_INFO | USER_ID | USER_ID, NICK, TEXT, TIME (connected since), COUNT (seconds since they last wrote), FLAGS, KIND (0 guest, 1 account), PUBKEY if they have one; LOGIN and HOST for moderators |
+| 0xA0 | CHAT_EDIT | ROOM_ID (0 = main chat), MSG_ID, TEXT | |
+| 0xA1 | CHAT_DELETE | ROOM_ID, MSG_ID | |
+| 0xA2 | MUTE | USER_ID, COUNT (minutes; 0 = may speak again), ROOM_ID (absent = the whole server) | |
+| 0xA3 | ROOM_SET | ROOM_ID, and PASSWORD (empty = open) and/or COUNT (slow mode, seconds) | |
+| 0xA4 | ROOM_KICK | ROOM_ID, USER_ID | |
+| 0xA5 | ROOM_OWNER | ROOM_ID, USER_ID | |
+| 0xA6 | DRAW | ROOM_ID, STROKE | |
+| 0xA7 | DRAW_GET | ROOM_ID | STROKE (repeated, oldest first) |
+| 0xA8 | DRAW_CLEAR | ROOM_ID | |
+| 0xA9 | GAME | USER_ID, TEXT (at most 1000 bytes) | |
+| 0xAA | KEY_LIST | | KEY (repeated) |
+| 0xAB | KEY_ADD | SIGN_KEY, NAME, PASSWORD | |
+| 0xAC | KEY_DEL | SIGN_KEY | |
+| 0xAD | UDP_OPEN | | TOKEN (8 bytes: the id), DATA (32 bytes: the key), PORT |
 
 LOGIN must be the first frame on a connection. An empty LOGIN (or "guest")
 joins as a guest if the server allows it.
@@ -102,8 +116,8 @@ joins as a guest if the server allows it.
 
 | Type | Name | Fields |
 |---|---|---|
-| 0x101 | CHAT | USER_ID, NICK, TEXT, EMOTE, TIME, ROOM_ID (room chat only), NAME (a sound to play, when the sender asked for one) |
-| 0x102 | PM | USER_ID, NICK, TEXT, TIME |
+| 0x101 | CHAT | USER_ID, NICK, TEXT, EMOTE, TIME, ROOM_ID (room chat only), NAME (a sound to play, when the sender asked for one), MSG_ID, REPLY_TO and QUOTE (an answer, and what it answers) |
+| 0x102 | PM | USER_ID, NICK, TIME, and TEXT or SEALED; PUBKEY (the sender's) |
 | 0x103 | USER_JOIN | USER |
 | 0x104 | USER_LEAVE | USER_ID |
 | 0x105 | USER_CHANGE | USER |
@@ -124,6 +138,15 @@ joins as a guest if the server allows it.
 | 0x114 | TYPING | USER_ID, and ROOM_ID (0 = main chat) or FLAGS = 1 (to you alone) |
 | 0x115 | POLL | ROOM_ID, USER_ID and NICK (who asked), TEXT, FLAGS (1 = closed), OPTION (repeated) |
 | 0x116 | PICTURE | USER_ID, NICK, TIME, DATA, and ROOM_ID or FLAGS = 1 (to you alone) |
+| 0x117 | CHAT_EDIT | ROOM_ID, MSG_ID, TEXT |
+| 0x118 | CHAT_DELETE | ROOM_ID, MSG_ID |
+| 0x119 | PERMS | PERMS (what you may do has changed) |
+| 0x11A | ROOM_INFO | ROOM_ID, USER_ID (who runs it; 0 = nobody who is here), COUNT (slow mode, seconds) |
+| 0x11B | DRAW | ROOM_ID, USER_ID, STROKE |
+| 0x11C | DRAW_CLEAR | ROOM_ID, USER_ID |
+| 0x11D | GAME | USER_ID, NICK, TEXT |
+| 0x11E | ROOM_KICKED | ROOM_ID, TEXT (you were put out) |
+| 0x11F | MUTED | ROOM_ID (0 = the whole server), USER_ID, COUNT, TEXT (a line to show) |
 
 ## Fields
 
@@ -174,6 +197,15 @@ joins as a guest if the server allows it.
 | 43 | OPTION | u32 votes, then the choice's text |
 | 44 | SETTING | four parts separated by newlines: name, kind, what it does, value (the value may itself contain newlines) |
 | 45 | STATUS | u32 user id, u32 flags (1 = away) |
+| 46 | MSG_ID | u64 |
+| 47 | REPLY_TO | u64: a MSG_ID |
+| 48 | QUOTE | UTF-8: the start of the message being answered |
+| 49 | PUBKEY | 32 bytes, X25519 |
+| 50 | SIGN_KEY | 32 bytes, Ed25519 |
+| 51 | SIGNATURE | 64 bytes, Ed25519 |
+| 52 | SEALED | see "Sealed private messages" |
+| 53 | STROKE | u8 colour (0 to 7), u8 width (1 to 20), then u16 x, u16 y for each point (at most 512) |
+| 54 | KEY | 32 bytes SIGN_KEY, u64 time added, name |
 
 Error codes: 1 bad request, 2 authentication, 3 denied, 4 not found,
 5 already exists, 6 full, 7 internal.
@@ -201,6 +233,21 @@ frame as a VOICE event to the room's other members. Sound is best-effort:
 the server drops frames from a sender who exceeds 140 a second (voice and
 music together) and frames for a listener whose queue is filling up, rather
 than delaying anything else.
+
+Voice may also go over UDP. UDP_OPEN returns an id, a key and a port; every
+packet is then
+
+    8 bytes id | u64 counter | ChaCha20-Poly1305 ciphertext and tag
+
+with the nonce `direction (0 from the client, 1 from the server), 0, 0, 0,
+counter` and the first 16 bytes as additional data. A counter that was seen
+before, or is far behind, is dropped. Inside, from the client: u8 kind (0
+ping, 2 room, 3 one person), u32 room or user, u16 sequence number, Opus
+frame. From the server: u8 kind (1 answer to a ping, 2, 3), u32 room, u32
+user, u16 sequence number, Opus frame. The client sends a ping every few
+seconds; while answers come back it uses UDP, otherwise VOICE frames. The
+server sends to the address the last genuine packet came from. The rules
+(membership, permissions, mutes, 140 frames a second) are the same.
 
 ## Music in a room
 
@@ -252,6 +299,77 @@ never answered.
 VOICE with a USER_ID and no ROOM_ID is a call with one person: it needs the
 private-message permission and reaches only that user, as a VOICE event
 with FLAGS = 1. Whether to play it is the receiving client's choice.
+
+## Changing, deleting, answering
+
+Every line of the main chat and of a room has a MSG_ID, unique on the
+server. Its writer may edit or delete it while it is in the history;
+moderators, and in a room whoever runs it, may delete any. When a message is
+deleted, answers to it lose their QUOTE.
+
+## Keeping order
+
+The account (or, for a guest, the connection) that creates a room runs it.
+It may set the topic, password and slow mode, mute, put out (the person
+cannot come back for ten minutes) and hand the room over; so may anyone with
+the kick permission. If a guest who runs a room leaves, it passes to whoever
+has been there longest. Moderators cannot be muted or put out. MUTE without
+a ROOM_ID needs the kick permission. Slow mode does not hold back
+moderators or whoever runs the room.
+
+## The whiteboard
+
+Each room has a sheet of 640 by 400. A stroke is sent when it is finished,
+or in pieces while it grows, each piece beginning with the last point of the
+one before. The server keeps the newest strokes (up to a limit) until the
+room closes, and does not send a stroke back to whoever drew it.
+
+## Games
+
+GAME passes a line of text to one person; the server does not read it. The
+clients use `KIND ID VERB ...` with KIND `chess`, `checkers` or `ships` and
+an ID made up by whoever invites:
+
+* `invite white` or `invite black` (the side offered), `accept`, `decline`,
+  `resign`, `draw` (an offer; it stands when both have sent it)
+* `move e2e4`, with `q`, `r` or `n` added for a promotion; a checkers move
+  is one step or one jump, squares named as in chess, black at the top
+* `ready HASH`: SHA-256, in hex, of `SALT:BOARD`, where SALT is 32 hex digits
+  and BOARD 100 characters, `.` or a ship's letter `a` to `e`
+* `shot N` (0 to 99), answered by `hit N R` with R 1 miss, 2 hit, 3 sunk; the
+  turn passes after every shot. Whoever got `invite black` shoots second.
+* `reveal BOARD SALT` when a game of ships ends, to check it against HASH
+
+A move that the rules do not allow ends the game.
+
+## Keys
+
+Each person has one secret file with two keys: an Ed25519 key for logging in
+and a secret from which a different X25519 key is derived for every server
+(so that two servers cannot tell it is the same person). PUBKEY in LOGIN
+announces the latter; the server passes it on in PM and USER_INFO.
+
+### Key login
+
+LOGIN with SIGN_KEY and SIGNATURE instead of PASSWORD. The signature is over
+
+    "kodiak-login-1" 0x00 | 32 bytes | login in lower case
+
+where the 32 bytes are the TLS 1.3 exporter value for the label
+`EXPORTER-kodiak-login` with no context, so a signature is worth nothing on
+any other connection. KEY_ADD needs the account's password.
+
+### Sealed private messages
+
+    0x01 | 32 bytes one-time X25519 key | ciphertext | 16 bytes tag
+
+The ciphertext is ChaCha20-Poly1305 of `u64 time written | text`, filled up
+with zero bytes to a multiple of 64 so that its length says little. Its key
+is derived from two shared secrets, one-time key with the receiver's key and
+the sender's key with the receiver's key, and the three public keys: only
+the receiver can open it, and they know it came from the sender. Receivers
+refuse a one-time key they have seen before. Clients remember people's keys
+and warn when one changes; `client/crypt.c` is the reference.
 
 ## Pictures in chat
 
@@ -316,6 +434,14 @@ with one OK or error frame, then:
 Resume: for downloads the client passes the length it already has as OFFSET.
 For uploads the server keeps partial data in a hidden `.name.part` file and
 tells the client where to continue through OFFSET in the ticket reply.
+
+## Over a WebSocket
+
+With `web_port` set the server also answers HTTPS: `/` is the browser
+client, and `/ws` a WebSocket (same origin only) whose binary messages carry
+the protocol above as a plain stream of bytes, split anywhere. A file's
+TOKEN is used in hex: `GET /get/TOKEN` downloads it, `POST /put/TOKEN`
+uploads the remaining `SIZE - OFFSET` bytes as its body.
 
 ## Trackers
 

@@ -43,6 +43,12 @@ static uint8_t *reply_copy;
 static Msg reply;
 static time_t last_skip;
 
+/* what people asked for, and what is still to be said to the room */
+static struct { char *path; uint32_t who; } wanted[20];
+static int nwanted;
+static char *answers[12];
+static int nanswers;
+
 static void say(const char *fmt, ...)
 {
     char ts[32];
@@ -118,6 +124,92 @@ static void title_of(const char *path, char *out, size_t n)
     text_clean(out, 0);
 }
 
+/* ------------------------------------------------------------ requests */
+
+static void answer(const char *fmt, ...)
+{
+    char text[600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof text, fmt, ap);
+    va_end(ap);
+    text_clean(text, 0);
+    if (nanswers < 12)
+        answers[nanswers++] = strdup(text);
+}
+
+/* Do all the words appear in the file's name, or in its folders' names? */
+static int matches(const char *path, const char *words)
+{
+    char w[200], *save = NULL;
+    size_t skip = strlen(folder);
+    const char *rel = strlen(path) > skip ? path + skip : path;
+    snprintf(w, sizeof w, "%s", words);
+    for (char *t = strtok_r(w, " ", &save); t; t = strtok_r(NULL, " ", &save))
+        if (!strcasestr(rel, t))
+            return 0;
+    return 1;
+}
+
+/* "!songs" or "!songs WORDS": what there is. */
+static void songs(const char *words)
+{
+    char line[500] = "", title[128];
+    int n = 0, shown = 0;
+    for (int i = 0; i < ntracks; i++) {
+        if (!matches(tracks[i], words))
+            continue;
+        if (n++ < 6) {
+            title_of(tracks[i], title, sizeof title);
+            size_t l = strlen(line);
+            snprintf(line + l, sizeof line - l, "%s%.70s", shown++ ? ", " : "", title);
+        }
+    }
+    if (!n)
+        answer("Nothing here has \"%.60s\" in its name.", words);
+    else if (n > shown)
+        answer("%s, and %d more. Ask for one with !request and a few words of its name.", line, n - shown);
+    else
+        answer("%s", line);
+}
+
+/* "!request WORDS": the first file that fits is played next in turn. */
+static void request(uint32_t who, const char *name, const char *words)
+{
+    char title[128];
+    int mine = 0, at = -1;
+    if (!*words) {
+        answer("Say !request and a few words of the song's name. !songs shows what there is.");
+        return;
+    }
+    for (int i = 0; i < nwanted; i++)
+        mine += wanted[i].who == who;
+    for (int i = 0; i < ntracks && at < 0; i++)
+        if (matches(tracks[i], words))
+            at = i;
+    if (at < 0) {
+        answer("Nothing here has \"%.60s\" in its name.", words);
+        return;
+    }
+    title_of(tracks[at], title, sizeof title);
+    for (int i = 0; i < nwanted; i++)
+        if (!strcmp(wanted[i].path, tracks[at])) {
+            answer("%s is already coming up.", title);
+            return;
+        }
+    if (mine >= 3 || nwanted >= 20) {
+        answer(mine >= 3 ? "%.60s, you already have three songs waiting." : "%.60s, the list is full. Try again in a while.", name);
+        return;
+    }
+    wanted[nwanted].path = strdup(tracks[at]);
+    wanted[nwanted++].who = who;
+    if (nwanted == 1)
+        answer("Next: %s", title);
+    else
+        answer("%s is number %d in line.", title, nwanted);
+    say("%s asked for %s", name, title);
+}
+
 /* ------------------------------------------------------------ talking to the server */
 
 static int listeners(void)
@@ -164,7 +256,14 @@ static void on_frame(const Msg *m, void *ud)
     case E_USER_LEAVE: member(uid, 0); break;
     case E_CHAT: {
         /* anyone in the room may move the radio along, now and then */
-        char *t = msg_dup_str(m, F_TEXT);
+        char *t = msg_dup_str(m, F_TEXT), *who = msg_dup_str(m, F_NICK);
+        text_clean(t, 0);
+        text_clean(who, 0);
+        if (rid == room && uid != my_id && !strncasecmp(t, "!request", 8) && (t[8] == ' ' || !t[8]))
+            request(uid, who, t[8] ? t + 9 : "");
+        else if (rid == room && uid != my_id && !strncasecmp(t, "!songs", 6) && (t[6] == ' ' || !t[6]))
+            songs(t[6] ? t + 7 : "");
+        free(who);
         if (rid == room && uid != my_id && (!strcasecmp(t, "!skip") || !strcasecmp(t, "!next")) && time(NULL) - last_skip >= 10) {
             last_skip = time(NULL);
             skip_asked = 1;
@@ -354,7 +453,7 @@ static int go_online(void)
     member(my_id, 1);
     t = begin(&b, T_ROOM_TOPIC);
     msg_u32(&b, F_ROOM_ID, room);
-    msg_str(&b, F_TEXT, "Radio. Say !skip for the next track.");
+    msg_str(&b, F_TEXT, "Radio. !skip for the next track, !songs and !request WORDS to choose one.");
     call(&b, t);
     say("in the room \"%s\" on %s as %s, %d listener%s", room_name, host, nick, listeners(), listeners() == 1 ? "" : "s");
     buf_free(&b);
@@ -389,7 +488,7 @@ static void idle(int ms)
 static void broadcast_loop(void)
 {
     Buf b = { 0 };
-    time_t last_ping = time(NULL), retry_at = 0;
+    time_t last_ping = time(NULL), retry_at = 0, answered = 0;
     int playing = 0;
     char title[128] = "";
     while (!lost) {
@@ -411,7 +510,9 @@ static void broadcast_loop(void)
                 retry_at = time(NULL) + 60;
                 continue;
             }
-            const char *path = tracks[next_track++];
+            char path[4096];
+            int asked = nwanted > 0;
+            snprintf(path, sizeof path, "%s", asked ? wanted[0].path : tracks[next_track]);
             title_of(path, title, sizeof title);
             uint32_t t = begin(&b, T_MUSIC_INFO);
             msg_u32(&b, F_ROOM_ID, room);
@@ -420,10 +521,14 @@ static void broadcast_loop(void)
                 if (lost)
                     break;
                 say("the server did not let the music start (%s); trying again shortly", refusal());
-                next_track--;
                 retry_at = time(NULL) + 20;
-                continue;
+                continue;                       /* the same one again, then */
             }
+            if (asked) {
+                free(wanted[0].path);
+                memmove(wanted, wanted + 1, sizeof wanted[0] * (size_t)--nwanted);
+            } else
+                next_track++;
             if (music_start(path)) {
                 say("skipping %s: %s", path, voice_error());
                 continue;
@@ -452,6 +557,17 @@ static void broadcast_loop(void)
                 say("%s could not be played (not something ffmpeg understands?)", title);
             playing = 0;
         }
+        if (nanswers && time(NULL) != answered) {       /* no more than one a second */
+            answered = time(NULL);
+            begin(&b, T_CHAT_SEND);
+            msg_u32(&b, F_ROOM_ID, room);
+            msg_str(&b, F_TEXT, answers[0]);
+            msg_end(&b);
+            if (conn_send(conn, &b))
+                lost = lost ? lost : 1;
+            free(answers[0]);
+            memmove(answers, answers + 1, sizeof answers[0] * (size_t)--nanswers);
+        }
         if (time(NULL) - last_ping >= 60) {
             last_ping = time(NULL);
             uint32_t t = begin(&b, T_PING);
@@ -469,7 +585,8 @@ static void usage(void)
          "Plays the music files in FOLDER (and the folders inside it) into ROOM,\n"
          "one after another, for as long as it runs. The room is created if it is\n"
          "not there. Without --always it is silent while nobody else is in the room.\n"
-         "People in the room can say !skip for the next track.\n\n"
+         "People in the room can say !skip for the next track, !songs to see what\n"
+         "there is (or !songs WORDS), and !request WORDS to have one played next.\n\n"
          "  -l LOGIN     account to log in with (its password comes from $KODIAK_PASSWORD);\n"
          "               without it the radio is a guest, which most servers do not let\n"
          "               create rooms\n"

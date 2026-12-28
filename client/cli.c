@@ -10,6 +10,8 @@
  */
 #define _GNU_SOURCE
 #include "knet.h"
+#include "crypt.h"
+#include <ctype.h>
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -109,6 +111,37 @@ static char *flat(char *s)
     return s;
 }
 
+/* The last message we said and the last one we heard where we are now, for
+ * /edit, /delete and /reply. */
+static uint64_t last_mine, last_heard;
+
+static const char *server_key(void)
+{
+    static char s[300];
+    snprintf(s, sizeof s, "%s:%d", host, port);
+    return s;
+}
+
+/* The text of a private message, opened if it was encrypted; *how says
+ * which. NULL when it cannot be read. */
+static char *pm_text(const Msg *m, const char *nick, const char **how)
+{
+    size_t kl, sl;
+    const uint8_t *k = msg_get(m, F_PUBKEY, &kl), *s = msg_get(m, F_SEALED, &sl);
+    *how = "not encrypted";
+    if (!s)
+        return str(m, F_TEXT, 1);
+    char *t = k && kl == 32 ? crypt_open(k, s, sl, NULL) : NULL;
+    if (t) {
+        int known = crypt_peer_check(server_key(), nick, k);
+        text_clean(t, 1);
+        *how = known == 2 ? "KEY CHANGED, see /key" : "encrypted";
+        if (!known)
+            crypt_peer_trust(server_key(), nick, k);
+    }
+    return t;
+}
+
 static void poll_out(const Msg *m)
 {
     char *q = str(m, F_TEXT, 0), *by = str(m, F_NICK, 0);
@@ -160,7 +193,19 @@ static void bot_event(const Msg *m, uint32_t uid, uint32_t rid)
         if (uid != my_id)
             out("%s\t%s\t%s\t%s\n", d && l == 1 && d[0] == 1 ? "emote" : "chat", rid ? "room" : "main", nick, text);
         break;
-    case E_PM: out("pm\t%s\t%s\n", nick, text); break;
+    case E_PM: {
+        const char *how;
+        char *t = pm_text(m, nick, &how);
+        if (t)
+            out("pm\t%s\t%s\t%s\n", nick, flat(t), how[0] == 'e' ? "encrypted" : how[0] == 'K' ? "key-changed" : "plain");
+        free(t);
+        break;
+    }
+    case E_CHAT_EDIT: out("edit\t%s\t%s\n", rid ? "room" : "main", text); break;
+    case E_CHAT_DELETE: out("delete\t%s\n", rid ? "room" : "main"); break;
+    case E_MUTED: out("muted\t%s\t%s\n", rid ? "room" : "main", text); break;
+    case E_PERMS: msg_get_u32(m, F_PERMS, &perms); break;
+    case E_ROOM_KICKED: room = 0; out("putout\t%s\n", text); break;
     case E_MAIL: {
         char *from = str(m, F_AUTHOR, 0);
         out("mail\t%s\t%s\n", flat(from), text);
@@ -213,6 +258,9 @@ static void on_event(const Msg *m)
     const uint8_t *d;
     msg_get_u32(m, F_USER_ID, &uid);
     msg_get_u32(m, F_ROOM_ID, &rid);
+    uint64_t mid = 0;
+    if (m->type == E_CHAT && rid == room && msg_get_u64(m, F_MSG_ID, &mid))
+        *(uid == my_id ? &last_mine : &last_heard) = mid;
     if (bot) {
         bot_event(m, uid, rid);
         return;
@@ -223,18 +271,26 @@ static void on_event(const Msg *m)
         uint64_t when = 0;
         msg_get_u64(m, F_TIME, &when);
         d = msg_get(m, F_EMOTE, &l);
+        char *quote = str(m, F_QUOTE, 0);
         stamp(when);
         if (rid)
             out("(room) ");
+        if (*quote)
+            out("(> %.60s) ", quote);
+        free(quote);
         out(d && l == 1 && d[0] == 1 ? "* %s %s\n" : "<%s> %s\n", nick, text);
         free(nick);
         free(text);
         break;
     }
     case E_PM: {
-        char *nick = str(m, F_NICK, 0), *text = str(m, F_TEXT, 1);
+        const char *how;
+        char *nick = str(m, F_NICK, 0), *text = pm_text(m, nick, &how);
         stamp(0);
-        out("*private* <%s> %s   (answer with /msg %s ...)\n", nick, text, nick);
+        if (text)
+            out("*private, %s* <%s> %s   (answer with /msg %s ...)\n", how, nick, text, nick);
+        else
+            out("*private* %s sent something that could not be read: altered, repeated, or for another key\n", nick);
         free(nick);
         free(text);
         break;
@@ -306,6 +362,52 @@ static void on_event(const Msg *m)
         char *nick = str(m, F_NICK, 0);
         stamp(0);
         out("-- %s showed a picture (not seen in a terminal)\n", nick);
+        free(nick);
+        break;
+    }
+    case E_CHAT_EDIT: {
+        char *t = str(m, F_TEXT, 0);
+        stamp(0);
+        out("-- a message was changed to: %s\n", t);
+        free(t);
+        break;
+    }
+    case E_CHAT_DELETE:
+        stamp(0);
+        out("-- a message was deleted\n");
+        break;
+    case E_MUTED: {
+        char *t = str(m, F_TEXT, 0);
+        stamp(0);
+        out("-- %s\n", t);
+        free(t);
+        break;
+    }
+    case E_PERMS:
+        msg_get_u32(m, F_PERMS, &perms);
+        out("-- an administrator changed what you are allowed to do here\n");
+        break;
+    case E_ROOM_INFO: {
+        uint32_t slow = 0;
+        msg_get_u32(m, F_COUNT, &slow);
+        out("-- %s runs this room%s", uid ? nick_of(uid) : "nobody here", slow ? "" : "\n");
+        if (slow)
+            out("; one line every %u seconds\n", slow);
+        break;
+    }
+    case E_ROOM_KICKED: {
+        char *t = str(m, F_TEXT, 0);
+        room = 0;
+        snprintf(room_name, sizeof room_name, "main chat");
+        out("-- %s You are back in the main chat.\n", t);
+        free(t);
+        break;
+    }
+    case E_GAME: {
+        char *t = str(m, F_TEXT, 0), *nick = str(m, F_NICK, 0);
+        if (strstr(t, " invite "))
+            out("-- %s wants to play %.*s, which needs the windowed client\n", nick, (int)strcspn(t, " "), t);
+        free(t);
         free(nick);
         break;
     }
@@ -547,6 +649,7 @@ static void cmd_join(Buf *b, uint32_t id, const char *pw)
         return;
     char *name = str(&reply, F_NAME, 0), *topic = str(&reply, F_TEXT, 0);
     room = id;
+    last_mine = last_heard = 0;
     snprintf(room_name, sizeof room_name, "%s", name);
     out("-- you are now talking in %s%s%s. /leave returns to the main chat.\n", name, *topic ? ": " : "", topic);
     free(name);
@@ -685,11 +788,77 @@ static void cmd_news(Buf *b)
     out(n ? "Read one with /read NUMBER.\n" : "The news board is empty.\n");
 }
 
+/* Whether we can write to someone encrypted. 1 yes (key is filled in), 0
+ * they have no key, -1 not without a warning first. */
+static int key_of(Buf *b, User *u, uint8_t key[32])
+{
+    static const uint8_t none[32];
+    size_t l, kl;
+    uint32_t t = next(b, T_USER_INFO);
+    msg_u32(b, F_USER_ID, u->id);
+    if (!call(b, t))
+        return -1;
+    const uint8_t *k = msg_get(&reply, F_PUBKEY, &l), *kind = msg_get(&reply, F_KIND, &kl);
+    if (k && l != 32)
+        k = NULL;
+    int seen = crypt_peer_check(server_key(), u->nick, k ? k : none);
+    if (k)
+        memcpy(key, k, 32);
+    if (seen == 2) {
+        out("! %s's key is not the one they had before%s. They may have a new computer, or someone\n"
+            "  may be in between. Compare /key %s by some other way; /trust %s goes on with it.\n", u->nick, k ? "" : " (they have none now)", u->nick, u->nick);
+        return -1;
+    }
+    if (k && !seen && kind && kl == 1 && kind[0] == 1)
+        crypt_peer_trust(server_key(), u->nick, k);
+    return k && crypt_pubkey();
+}
+
+static void send_private(Buf *b, User *u, const char *text)
+{
+    uint8_t key[32], sealed[4400];
+    int enc = key_of(b, u, key);
+    if (enc < 0)
+        return;
+    size_t n = enc ? crypt_seal(key, text, strlen(text), sealed) : 0;
+    if (enc && !n) {
+        out("! Not sent: it could not be encrypted.\n");
+        return;
+    }
+    uint32_t t = next(b, T_PM_SEND);
+    msg_u32(b, F_USER_ID, u->id);
+    if (n)
+        msg_put(b, F_SEALED, sealed, n);
+    else
+        msg_str(b, F_TEXT, text);
+    if (call(b, t))
+        out("-> %s (%s): %s\n", u->nick, n ? "encrypted" : "not encrypted", text);
+}
+
+static void add_key(Buf *b)
+{
+    char box[70] = "terminal";
+    char *p = getpass("Your password: ");
+    gethostname(box, sizeof box - 1);
+    uint32_t t = next(b, T_KEY_ADD);
+    msg_put(b, F_SIGN_KEY, crypt_signkey(), 32);
+    msg_str(b, F_NAME, box);
+    msg_str(b, F_PASSWORD, p ? p : "");
+    if (call(b, t))
+        out("-- this computer can log in without the password now: kodiak-cli -k -l LOGIN ...\n");
+    if (p)
+        memset(p, 0, strlen(p));
+}
+
 static void help(void)
 {
     out("Type a line to say it. Commands:\n"
         "  /who                      who is online\n"
         "  /msg NICK TEXT            private message\n"
+        "  /reply TEXT               answer the last thing said\n"
+        "  /edit TEXT   /delete      change or take back your last line\n"
+        "  /key NICK                 check that nobody is between you   /trust NICK\n"
+        "  /addkey                   let this computer log in without the password\n"
         "  /me TEXT                  an action\n"
         "  /nick NAME                change your nickname\n"
         "  /rooms                    list rooms         /join N [PASSWORD]   /leave\n"
@@ -769,12 +938,61 @@ static void command(Buf *b, char *line)
         }
         *text++ = 0;
         if ((u = by_nick(arg))) {
-            t = next(b, T_PM_SEND);
-            msg_u32(b, F_USER_ID, u->id);
-            msg_str(b, F_TEXT, text);
-            if (call(b, t))
-                out("-> %s: %s\n", u->nick, text);
+            User who = *u;                      /* the list may change while we ask */
+            send_private(b, &who, text);
         }
+    } else if (!strcmp(line, "/edit") || !strcmp(line, "/delete")) {
+        int edit = line[1] == 'e';
+        if (!last_mine || (edit && !*arg)) {
+            out(last_mine ? "! /edit TEXT\n" : "! You have not said anything here that can be changed.\n");
+            return;
+        }
+        t = next(b, edit ? T_CHAT_EDIT : T_CHAT_DELETE);
+        msg_u32(b, F_ROOM_ID, room);
+        msg_u64(b, F_MSG_ID, last_mine);
+        if (edit)
+            msg_str(b, F_TEXT, arg);
+        if (call(b, t) && !edit)
+            last_mine = 0;
+    } else if (!strcmp(line, "/reply") && *arg && !(isdigit((unsigned char)*arg) && strchr(arg, '|'))) {
+        if (!last_heard) {
+            out("! Nobody has said anything here to answer yet.\n");
+            return;
+        }
+        t = next(b, T_CHAT_SEND);
+        if (room)
+            msg_u32(b, F_ROOM_ID, room);
+        msg_str(b, F_TEXT, arg);
+        msg_u64(b, F_REPLY_TO, last_heard);
+        call(b, t);
+    } else if ((!strcmp(line, "/key") || !strcmp(line, "/trust")) && *arg) {
+        static const uint8_t none[32];
+        User *u = by_nick(arg);
+        size_t l;
+        char num[80];
+        if (!u)
+            return;
+        char nick[100];
+        snprintf(nick, sizeof nick, "%s", u->nick);
+        t = next(b, T_USER_INFO);
+        msg_u32(b, F_USER_ID, u->id);
+        if (!call(b, t))
+            return;
+        const uint8_t *k = msg_get(&reply, F_PUBKEY, &l);
+        if (!k || l != 32)
+            k = none;
+        if (line[1] == 't') {
+            crypt_peer_trust(server_key(), nick, k);
+            out("-- going on with the key %s has now\n", nick);
+        } else if (k == none)
+            out("%s has no key: private messages with them are not encrypted.\n", nick);
+        else {
+            crypt_safety(k, num);
+            out("Safety number with %s:\n  %s\nIf they see the same number (/key %s), nobody is in between.\n", nick, num, "YOU");
+        }
+    } else if (!strcmp(line, "/addkey") && !bot) {
+        if (crypt_signkey())
+            add_key(b);
     } else if (!strcmp(line, "/nick") && *arg) {
         t = next(b, T_SET_NICK);
         msg_str(b, F_NICK, arg);
@@ -805,6 +1023,7 @@ static void command(Buf *b, char *line)
             msg_u32(b, F_ROOM_ID, room);
             call(b, t);
             room = 0;
+            last_mine = last_heard = 0;
             snprintf(room_name, sizeof room_name, "main chat");
             out("-- back in the main chat\n");
         }
@@ -941,7 +1160,8 @@ static void command(Buf *b, char *line)
 int main(int argc, char **argv)
 {
     const char *login = "", *nick = getenv("USER") ? getenv("USER") : "";
-    char line[4200], pass[200] = "";
+    char line[4200], pass[200] = "", why[300];
+    int with_key = 0;
     Buf b = { 0 }, store = { 0 };
     Msg m;
 
@@ -952,11 +1172,14 @@ int main(int argc, char **argv)
             nick = argv[++i];
         else if (!strcmp(argv[i], "--bot"))
             bot = 1;
+        else if (!strcmp(argv[i], "-k"))
+            with_key = 1;
         else if (argv[i][0] == '-' || host[0]) {
             puts("kodiak-cli - terminal client for Kodiak servers\n\n"
-                 "usage: kodiak-cli [--bot] [-l LOGIN] [-n NICK] host[:port]\n\n"
+                 "usage: kodiak-cli [--bot] [-k] [-l LOGIN] [-n NICK] host[:port]\n\n"
                  "Without -l you join as a guest. Type /help once connected.\n"
-                 "The password is asked for, or taken from $KODIAK_PASSWORD.\n\n"
+                 "The password is asked for, or taken from $KODIAK_PASSWORD.\n"
+                 "-k logs in with this computer's key instead; /addkey sets that up.\n\n"
                  "--bot is for scripts: what happens is printed one event to a line,\n"
                  "fields separated by tabs (chat, pm, join, leave, ...), and lines\n"
                  "read from standard input are said or run as commands.");
@@ -977,7 +1200,9 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     if (pipe(xpipe))
         return 1;
-    if (*login) {
+    if (crypt_init(why, sizeof why))
+        fprintf(stderr, "kodiak-cli: private messages cannot be encrypted: %s\n", why);
+    if (*login && !with_key) {
         const char *env = getenv("KODIAK_PASSWORD");
         char *p = env ? NULL : bot ? NULL : getpass("Password: ");
         snprintf(pass, sizeof pass, "%s", env ? env : p ? p : "");
@@ -987,10 +1212,16 @@ int main(int argc, char **argv)
     if (!(conn = open_trusted()))
         return 1;
 
+    crypt_use_server(conn_fingerprint(conn));
     msg_begin(&b, T_LOGIN, 1);
     msg_u16(&b, F_VERSION, K_VERSION);
     msg_str(&b, F_LOGIN, login);
-    msg_str(&b, F_PASSWORD, pass);
+    if (with_key)
+        crypt_login(conn, &b, login);
+    else
+        msg_str(&b, F_PASSWORD, pass);
+    if (crypt_pubkey())
+        msg_put(&b, F_PUBKEY, crypt_pubkey(), 32);
     msg_str(&b, F_NICK, *nick ? nick : login);
     msg_end(&b);
     memset(pass, 0, sizeof pass);

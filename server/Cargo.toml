@@ -1,6 +1,6 @@
 [package]
 name = "kodiakd"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Kodiak server: chat, files and news over an encrypted protocol"
 license = "MIT"
@@ -16,6 +16,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 sha2 = "0.10"
+ring = "0.17"
+rustls-pemfile = "2"
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
 rpassword = "7"
 
 [profile.release]

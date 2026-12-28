@@ -17,6 +17,10 @@
 #define FL_CLOSED 1                  /* FLAGS on a poll: voting has ended */
 #define FL_WELCOME 1                 /* FLAGS in the login reply: there is a welcome text... */
 #define FL_MUST_AGREE 2              /* ...and it must be accepted first */
+#define LF_MINE 1                    /* FLAGS after a LINE in history: we wrote it... */
+#define LF_EDITED 2                  /* ...and it was changed afterwards */
+#define BOARD_W 640                  /* the whiteboard; a stroke is u8 colour, u8 width, u16 x, u16 y ... */
+#define BOARD_H 400
 #define PICTURE_MAX_SIDE 240         /* a picture in chat: u16 width, u16 height, RGB pixels */
 #define FLAG_TOP 0x80000000u         /* room: needs a password; account: awaits approval */
 #define ICON_CUSTOM 0xffff          /* the user has a picture; fetch it with T_AVATAR_GET */
@@ -33,6 +37,9 @@ enum {
     T_TYPING = 0x90, T_POLL_CREATE = 0x91, T_POLL_VOTE = 0x92, T_POLL_CLOSE = 0x93, T_POLL_GET = 0x94,
     T_PICTURE = 0x95, T_BANNER_GET = 0x96, T_AGREE = 0x97, T_CONFIG_GET = 0x98, T_CONFIG_SET = 0x99,
     T_SET_STATUS = 0x9a, T_USER_INFO = 0x9b,
+    T_CHAT_EDIT = 0xa0, T_CHAT_DELETE = 0xa1, T_MUTE = 0xa2, T_ROOM_SET = 0xa3, T_ROOM_KICK = 0xa4, T_ROOM_OWNER = 0xa5,
+    T_DRAW = 0xa6, T_DRAW_GET = 0xa7, T_DRAW_CLEAR = 0xa8, T_GAME = 0xa9,
+    T_KEY_LIST = 0xaa, T_KEY_ADD = 0xab, T_KEY_DEL = 0xac, T_UDP_OPEN = 0xad,
     T_FILE_LIST = 0x20, T_FILE_DOWNLOAD = 0x21, T_FILE_UPLOAD = 0x22,
     T_FILE_MKDIR = 0x23, T_FILE_DELETE = 0x24, T_FILE_SEARCH = 0x25, T_FILE_COMMENT = 0x26, T_FILE_INFO = 0x27,
     T_NEWS_LIST = 0x30, T_NEWS_GET = 0x31, T_NEWS_POST = 0x32, T_NEWS_DELETE = 0x33,
@@ -47,7 +54,9 @@ enum {
     E_ROOM_JOIN = 0x10a, E_ROOM_LEAVE = 0x10b, E_ROOM_CHANGE = 0x10c, E_ROOM_CLOSED = 0x10d,
     E_VOICE = 0x10e, E_MAIL = 0x10f, E_ROOM_TOPIC = 0x110,
     E_ASSET_CHANGE = 0x111, E_MUSIC = 0x112, E_MUSIC_INFO = 0x113,
-    E_TYPING = 0x114, E_POLL = 0x115, E_PICTURE = 0x116
+    E_TYPING = 0x114, E_POLL = 0x115, E_PICTURE = 0x116,
+    E_CHAT_EDIT = 0x117, E_CHAT_DELETE = 0x118, E_PERMS = 0x119, E_ROOM_INFO = 0x11a, E_DRAW = 0x11b,
+    E_DRAW_CLEAR = 0x11c, E_GAME = 0x11d, E_ROOM_KICKED = 0x11e, E_MUTED = 0x11f
 };
 
 enum {
@@ -57,7 +66,8 @@ enum {
     F_VERSION, F_TIME, F_AUTHOR,
     F_ROOM_ID, F_ROOM, F_NAME, F_PORT, F_COUNT, F_HOST, F_SERVER, F_ACCOUNT, F_AVATAR,
     F_NEW_PASSWORD, F_AUDIO, F_LINE, F_BAN, F_KIND, F_DATA, F_ASSET,
-    F_FLAGS, F_OPTION, F_SETTING, F_STATUS
+    F_FLAGS, F_OPTION, F_SETTING, F_STATUS,
+    F_MSG_ID, F_REPLY_TO, F_QUOTE, F_PUBKEY, F_SIGN_KEY, F_SIGNATURE, F_SEALED, F_STROKE, F_KEY
 };
 
 enum {
@@ -94,6 +104,7 @@ Conn *conn_open(const char *host, int port, char *err, size_t errlen);
 void conn_close(Conn *c);
 int conn_fd(Conn *c);
 const uint8_t *conn_fingerprint(Conn *c);              /* 32 bytes, SHA-256 of the server certificate */
+int conn_binding(Conn *c, uint8_t out[32]);            /* a value only the two ends of this connection know; 0 on success */
 void fp_text(const uint8_t fp[32], char out[96]);
 void conn_set_nonblocking(Conn *c);
 int conn_send(Conn *c, Buf *b);                        /* 0 on success */

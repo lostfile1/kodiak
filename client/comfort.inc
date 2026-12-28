@@ -110,6 +110,8 @@ static int ignored_id(uint32_t uid)
 
 static void ignore_set(const char *nick, int on)
 {
+    ud_fresh();
+    ignore_load();
     WMPropList *l = WMCreatePLArray(NULL);
     for (int i = 0; i < A.nign; i++)
         if (strcasecmp(A.ign[i], nick)) {
@@ -573,6 +575,12 @@ static void prefs_save(WMWidget *w, void *d)
         return;
     }
     text_clean(about, 0);
+    ud_fresh();
+    int noise = WMGetButtonSelected(A.pf_noise), echo = WMGetButtonSelected(A.pf_echo);
+    int cleaner = noise != pref_yes("NoiseSuppression", 1) || echo != pref_yes("EchoCancellation", 1);
+    pref_put("NoiseSuppression", noise ? "YES" : "NO");
+    pref_put("EchoCancellation", echo ? "YES" : "NO");
+    voice_clean(noise, echo);
     pref_put("AutoReconnect", WMGetButtonSelected(A.pf_rc) ? "YES" : "NO");
     pref_put("ChatLogs", WMGetButtonSelected(A.pf_logs) ? "YES" : "NO");
     pref_put_int("AwayMinutes", atoi(away) < 0 ? 0 : atoi(away));
@@ -589,7 +597,7 @@ static void prefs_save(WMWidget *w, void *d)
     /* push to talk may have changed under a microphone that is open */
     int was = A.ptt;
     ptt_load();
-    if (was != A.ptt && (A.talk_room || A.call_uid)) {
+    if ((was != A.ptt || cleaner) && (A.talk_room || A.call_uid)) {
         mic_close();
         if (mic_open())
             chat_note("%s", voice_error());
@@ -622,7 +630,7 @@ static void show_prefs(WMWidget *w, void *d)
     }
     A.prefwin = WMCreateWindowWithStyle(A.scr, "preferences", WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask);
     WMSetWindowTitle(A.prefwin, "Preferences");
-    WMResizeWidget(A.prefwin, 430, 470);
+    WMResizeWidget(A.prefwin, 430, 510);
     WMSetWindowCloseAction(A.prefwin, prefs_close, NULL);
 
     label(A.prefwin, "Connection", 12, 8, 200, A.bold);
@@ -659,20 +667,25 @@ static void show_prefs(WMWidget *w, void *d)
     WMSetTextFieldText(A.pf_key, key && *key ? key : "F8");
     WMSetLabelTextColor(label(A.prefwin, "The key works from any window while a room's Talk or a Call is ticked.", 34, 290, 386, A.small), A.dark);
 
-    label(A.prefwin, "Chat appearance", 12, 320, 200, A.bold);
-    A.pf_dark = pref_switch("Dark chat (light text on a dark background)", 342, pref_yes("DarkChat", 0));
-    label(A.prefwin, "Text size:", 14, 372, 70, NULL);
+    A.pf_noise = pref_switch("Take steady noise (fans, hiss) out of my microphone", 308, voice_can_clean() && pref_yes("NoiseSuppression", 1));
+    A.pf_echo = pref_switch("Cancel echo from my speakers", 330, voice_can_clean() && pref_yes("EchoCancellation", 1));
+    WMSetButtonEnabled(A.pf_noise, voice_can_clean());
+    WMSetButtonEnabled(A.pf_echo, voice_can_clean());
+
+    label(A.prefwin, "Chat appearance", 12, 360, 200, A.bold);
+    A.pf_dark = pref_switch("Dark chat (light text on a dark background)", 382, pref_yes("DarkChat", 0));
+    label(A.prefwin, "Text size:", 14, 412, 70, NULL);
     A.pf_size = WMCreatePopUpButton(A.prefwin);
-    place(A.pf_size, 86, 369, 70, 22);
+    place(A.pf_size, 86, 409, 70, 22);
     for (int s = 10; s <= 20; s += 2) {
         snprintf(num, sizeof num, "%d", s);
         WMAddPopUpButtonItem(A.pf_size, num);
     }
     WMSetPopUpButtonSelectedItem(A.pf_size, (pref_int("ChatSize", 12, 9, 24) - 10) / 2 > 5 ? 5 : (pref_int("ChatSize", 12, 9, 24) - 10) / 2);
-    WMSetLabelTextColor(label(A.prefwin, "These two take effect the next time Kodiak starts.", 14, 398, 400, A.small), A.dark);
+    WMSetLabelTextColor(label(A.prefwin, "These two take effect the next time Kodiak starts.", 14, 438, 400, A.small), A.dark);
 
-    place(button(A.prefwin, "Cancel", prefs_close), 238, 430, 86, 26);
-    place(button(A.prefwin, "Save", prefs_save), 332, 430, 86, 26);
+    place(button(A.prefwin, "Cancel", prefs_close), 238, 470, 86, 26);
+    place(button(A.prefwin, "Save", prefs_save), 332, 470, 86, 26);
     show_window(A.prefwin);
 }
 
@@ -694,7 +707,8 @@ static void rc_remember(const char *host, int port, const char *login, const cha
     char h[256], l[64], p[256], n[100];
     snprintf(h, sizeof h, "%s", host);
     snprintf(l, sizeof l, "%s", login);
-    snprintf(p, sizeof p, "%s", pass);
+    snprintf(p, sizeof p, "%s", pass ? pass : "");
+    A.rc_key = !pass;
     snprintf(n, sizeof n, "%s", nick);
     memcpy(A.rc_host, h, sizeof h);
     memcpy(A.rc_login, l, sizeof l);
@@ -740,7 +754,7 @@ static void rc_try(void *d)
     A.rc_timer = NULL;
     if (A.conn || !A.rc_want)
         return;
-    int r = do_connect(A.rc_host, A.rc_port, A.rc_login, A.rc_pass, A.rc_nick, 1);
+    int r = do_connect(A.rc_host, A.rc_port, A.rc_login, A.rc_key ? NULL : A.rc_pass, A.rc_nick, 1);
     if (r == 1) {
         chat_note("Reconnected.");
         if (A.rc_nrooms) {

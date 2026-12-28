@@ -299,6 +299,12 @@ void conn_close(Conn *c)
 int conn_fd(Conn *c) { return c->fd; }
 const uint8_t *conn_fingerprint(Conn *c) { return c->fp; }
 
+int conn_binding(Conn *c, uint8_t out[32])
+{
+    static const char label[] = "EXPORTER-kodiak-login";
+    return SSL_export_keying_material(c->ssl, out, 32, label, sizeof label - 1, NULL, 0, 0) == 1 ? 0 : -1;
+}
+
 void fp_text(const uint8_t fp[32], char out[96])
 {
     for (int i = 0; i < 32; i++)

@@ -207,38 +207,50 @@ static size_t picture_make(const char *path, uint8_t *out, char *msg, size_t msg
     return 4 + (size_t)w * (size_t)h * 3;
 }
 
+/* A picture's line in a chat view, from the store below. */
+static void picture_draw(WMText *t, const Item *it)
+{
+    char buf[160], key[24];
+    int i;
+    stamp(t, it->when);
+    snprintf(buf, sizeof buf, "%s: ", it->nick);
+    text_add(t, A.cbold, it->mine ? A.c_me : A.c_nick, buf);
+    for (i = 0; i < PIC_KEEP; i++)
+        if (pics[i].rgb && pics[i].serial == it->pic)
+            break;
+    RImage *img = i < PIC_KEEP ? RCreateImage(pics[i].w, pics[i].h, False) : NULL;
+    WMPixmap *pix = NULL;
+    if (img) {
+        memcpy(img->data, pics[i].rgb, (size_t)pics[i].w * (size_t)pics[i].h * 3);
+        pix = WMCreatePixmapFromRImage(A.scr, img, 0);
+        RReleaseImage(img);
+    }
+    if (pix) {
+        snprintf(key, sizeof key, "pic:%u", it->pic);
+        block_add(t, WMCreateTextBlockWithPixmap(t, pix, key, A.c_text, False, 0));
+        WMReleasePixmap(pix);
+    } else
+        text_add(t, A.cfont, A.c_dim, "[an older picture]");
+    text_end(t);
+}
+
 /* Put a picture (as the protocol carries it) into a chat view. */
 static void picture_show(WMText *t, const char *nick, const uint8_t *d, size_t l, int mine, uint64_t when)
 {
-    char buf[160], key[24];
     if (l < 4)
         return;
     int w = rd16(d), h = rd16(d + 2);
     if (w < 1 || h < 1 || w > PICTURE_MAX_SIDE || h > PICTURE_MAX_SIDE || l != 4 + (size_t)w * (size_t)h * 3)
         return;
-    RImage *img = RCreateImage(w, h, False);
-    if (!img)
-        return;
-    memcpy(img->data, d + 4, (size_t)w * (size_t)h * 3);
-    WMPixmap *pix = WMCreatePixmapFromRImage(A.scr, img, 0);
-    RReleaseImage(img);
-    if (!pix)
-        return;
-    int slot = (int)(pic_serial % PIC_KEEP);    /* kept for the viewer; the oldest gives way */
+    int slot = (int)(pic_serial % PIC_KEEP);    /* the oldest gives way */
     free(pics[slot].rgb);
     pics[slot].serial = ++pic_serial;
     pics[slot].w = w;
     pics[slot].h = h;
     pics[slot].rgb = malloc((size_t)w * (size_t)h * 3);
     memcpy(pics[slot].rgb, d + 4, (size_t)w * (size_t)h * 3);
-    snprintf(key, sizeof key, "pic:%u", pic_serial);
-    WMFreezeText(t);
-    stamp(t, when);
-    snprintf(buf, sizeof buf, "%s: ", nick);
-    text_add(t, A.cbold, mine ? A.c_me : A.c_nick, buf);
-    block_add(t, WMCreateTextBlockWithPixmap(t, pix, key, A.c_text, False, 0));
-    WMReleasePixmap(pix);
-    text_end(t);
+    Item it = { .kind = IT_PIC, .pic = pic_serial, .mine = mine, .when = when, .nick = (char *)nick, .text = "[picture]" };
+    view_add(t, &it);
     log_chat(t, nick, "[picture]", 0);
 }
 
@@ -446,13 +458,13 @@ static void call_toggle(WMWidget *w, void *data)
 }
 
 /* Voice arrived from one person directly. */
-static void call_heard(uint32_t uid, const uint8_t *d, size_t l)
+static void call_heard(uint32_t uid, const uint8_t *d, size_t l, int seq)
 {
     User *u = find_user(uid);
     if (!u || ignored_id(uid))
         return;
     if (A.call_uid == uid) {
-        voice_play(uid, d, (int)l);
+        voice_play(uid, d, (int)l, seq);
         int started = now_s() - u->spoke > 0.6;
         u->spoke = A.last_voice = now_s();
         if (started)
@@ -518,8 +530,9 @@ static void typing_pm(void *self, WMNotification *n)
 
 static void pm_title(PM *p)
 {
+    static const char *how[] = { "", "   [encrypted]", "   [not encrypted]", "   [KEY CHANGED]" };
     char title[240];
-    snprintf(title, sizeof title, now_s() < p->typing_until ? "Message - %s   (typing...)" : "Message - %s", p->nick);
+    snprintf(title, sizeof title, "Message - %s%s%s", p->nick, how[p->crypt], now_s() < p->typing_until ? "   (typing...)" : "");
     WMSetWindowTitle(p->win, title);
 }
 
@@ -856,6 +869,8 @@ static int welcome_seen(const char *hash, int store)
 {
     char key[300];
     snprintf(key, sizeof key, "%s:%d", A.host, A.port);
+    if (store)
+        ud_fresh();
     WMPropList *all = WMGetUDObjectForKey(A.ud, "Welcomes"), *k = WMCreatePLString(key);
     WMPropList *have = all && WMIsPLDictionary(all) ? WMGetFromPLDictionary(all, k) : NULL;
     int seen = have && WMIsPLString(have) && !strcmp(WMGetFromPLString(have), hash);

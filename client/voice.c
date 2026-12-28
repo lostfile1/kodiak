@@ -182,8 +182,10 @@ void voice_init(int notify_fd) { (void)notify_fd; }
 const char *voice_error(void) { return none; }
 int voice_talk(int on) { (void)on; return -1; }
 int voice_talking(void) { return 0; }
+int voice_can_clean(void) { return 0; }
+void voice_clean(int noise, int echo) { (void)noise; (void)echo; }
 int voice_next_frame(uint8_t *out, int max, int *kind) { (void)out; (void)max; (void)kind; return 0; }
-void voice_play(uint32_t user, const uint8_t *data, int len) { (void)user; (void)data; (void)len; }
+void voice_play(uint32_t user, const uint8_t *data, int len, int seq) { (void)user; (void)data; (void)len; (void)seq; }
 void music_play(uint32_t user, const uint8_t *data, int len) { (void)user; (void)data; (void)len; }
 void music_set_muted(int muted) { (void)muted; }
 void audio_set_volume(int which, int percent) { (void)which; (void)percent; }
@@ -199,6 +201,10 @@ void sound_play(const int16_t *pcm, size_t samples) { (void)pcm; (void)samples; 
 #include <opus/opus.h>
 #include <pthread.h>
 #include <time.h>
+#ifdef HAVE_SPEEXDSP
+#include <speex/speex_echo.h>
+#include <speex/speex_preprocess.h>
+#endif
 
 #define OUT_RATE 48000
 #define OUT_FRAME 960                    /* 20 ms at the output rate */
@@ -224,7 +230,7 @@ static int q_head, q_count;
 static int32_t ring[RING * 2];
 static uint64_t play_pos;                /* stereo frames played so far */
 static uint64_t end_pos;                 /* the furthest anything has been mixed */
-static struct { uint64_t key; OpusDecoder *dec; int channels; uint64_t write_pos; } speaker[SPEAKERS];
+static struct { uint64_t key; OpusDecoder *dec; int channels, seq; uint64_t write_pos; } speaker[SPEAKERS];
 static int playing, music_muted;
 
 /* ---- playing a file */
@@ -317,6 +323,90 @@ int voice_next_frame(uint8_t *out, int max, int *kind)
     return len;
 }
 
+/* ------------------------------------------------------------ cleaning up the microphone */
+
+static int clean_noise = 1, clean_echo = 1;
+void voice_clean(int noise, int echo) { clean_noise = noise; clean_echo = echo; }
+
+#ifdef HAVE_SPEEXDSP
+int voice_can_clean(void) { return 1; }
+
+/* What went to the speakers, at the microphone's rate, for the echo
+ * canceller to look for in what the microphone picks up (under `lock`). */
+#define REF (MIC_RATE * 2)
+static int16_t ref[REF];
+static uint64_t ref_w, ref_r;
+
+static void ref_played(const int16_t *stereo)
+{
+    for (int i = 0; i < MIC_FRAME; i++) {
+        int v = 0;
+        for (int k = 0; k < 6; k++)              /* three stereo frames become one sample */
+            v += stereo[i * 6 + k];
+        ref[ref_w++ % REF] = (int16_t)(v / 6);
+    }
+}
+
+/* The next frame of it. The speakers' buffer fills in a burst when
+ * playback starts, which leaves the reader behind by about as long as the
+ * sound takes to come out; the canceller's memory covers the rest. */
+static void ref_take(int16_t *out)
+{
+    pthread_mutex_lock(&lock);
+    if (ref_w - ref_r > MIC_FRAME * 8)
+        ref_r = ref_w - MIC_FRAME * 4;           /* playback restarted, or we fell behind */
+    if (ref_w - ref_r >= MIC_FRAME)
+        for (int i = 0; i < MIC_FRAME; i++)
+            out[i] = ref[ref_r++ % REF];
+    else
+        memset(out, 0, sizeof(int16_t) * MIC_FRAME);
+    pthread_mutex_unlock(&lock);
+}
+
+typedef struct { SpeexEchoState *echo; SpeexPreprocessState *pre; } Cleaner;
+
+static void cleaner_open(Cleaner *c)
+{
+    int rate = MIC_RATE, on = 1, off = 0, db = -25;
+    memset(c, 0, sizeof *c);
+    if (clean_echo && (c->echo = speex_echo_state_init(MIC_FRAME, MIC_RATE / 4)))    /* a quarter second of room */
+        speex_echo_ctl(c->echo, SPEEX_ECHO_SET_SAMPLING_RATE, &rate);
+    if ((clean_noise || c->echo) && (c->pre = speex_preprocess_state_init(MIC_FRAME, MIC_RATE))) {
+        speex_preprocess_ctl(c->pre, SPEEX_PREPROCESS_SET_DENOISE, clean_noise ? &on : &off);
+        speex_preprocess_ctl(c->pre, SPEEX_PREPROCESS_SET_NOISE_SUPPRESS, &db);
+        if (c->echo)
+            speex_preprocess_ctl(c->pre, SPEEX_PREPROCESS_SET_ECHO_STATE, c->echo);
+    }
+}
+
+static void cleaner_run(Cleaner *c, int16_t *pcm)
+{
+    if (c->echo) {
+        int16_t far[MIC_FRAME], out[MIC_FRAME];
+        ref_take(far);
+        speex_echo_cancellation(c->echo, pcm, far, out);
+        memcpy(pcm, out, sizeof out);
+    }
+    if (c->pre)
+        speex_preprocess_run(c->pre, pcm);
+}
+
+static void cleaner_close(Cleaner *c)
+{
+    if (c->pre)
+        speex_preprocess_state_destroy(c->pre);
+    if (c->echo)
+        speex_echo_state_destroy(c->echo);
+}
+#else
+int voice_can_clean(void) { return 0; }
+typedef struct { int unused; } Cleaner;
+static void cleaner_open(Cleaner *c) { (void)c; (void)clean_noise; (void)clean_echo; }
+static void cleaner_run(Cleaner *c, int16_t *pcm) { (void)c; (void)pcm; }
+static void cleaner_close(Cleaner *c) { (void)c; }
+static void ref_played(const int16_t *stereo) { (void)stereo; }
+#endif
+
 /* ------------------------------------------------------------ microphone */
 
 static void *capture(void *arg)
@@ -327,10 +417,12 @@ static void *capture(void *arg)
     int16_t pcm[MIC_FRAME];
     double start = mono();
     uint64_t frames = 0;
+    Cleaner clean;
+    cleaner_open(&clean);
     if (enc) {
         opus_encoder_ctl(enc, OPUS_SET_BITRATE(20000));
         opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
-        opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(5));
+        opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(10));
     }
     while (talking && enc) {
         snd_pcm_sframes_t n = snd_pcm_readi(h, pcm, MIC_FRAME);
@@ -342,6 +434,7 @@ static void *capture(void *arg)
         if (n < MIC_FRAME)
             memset(pcm + n, 0, sizeof(int16_t) * (size_t)(MIC_FRAME - n));
         pace(start, ++frames);
+        cleaner_run(&clean, pcm);
         /* a simple gate: nothing is sent during silence, with a short tail so words are not clipped */
         int peak = 0;
         for (int i = 0; i < MIC_FRAME; i++) {
@@ -357,6 +450,7 @@ static void *capture(void *arg)
         if (len > 2)
             enqueue(AUDIO_VOICE, out, len);
     }
+    cleaner_close(&clean);
     if (enc)
         opus_encoder_destroy(enc);
     snd_pcm_close(h);
@@ -405,6 +499,7 @@ static void *playback(void *arg)
             *s = 0;
         }
         play_pos += OUT_FRAME;
+        ref_played(pcm);
         pthread_mutex_unlock(&lock);
         snd_pcm_sframes_t n = snd_pcm_writei(h, pcm, OUT_FRAME);
         if (n < 0 && snd_pcm_recover(h, (int)n, 1) < 0) {
@@ -466,7 +561,10 @@ static int mix(uint64_t *w, const int16_t *pcm, int frames, int channels, uint64
     return mixed_until(*w);
 }
 
-static void heard(uint64_t key, int channels, uint64_t lead, int gain, const uint8_t *data, int len)
+/* seq is a frame counter for frames that can get lost or overtake each
+ * other, or -1. Late ones are left out; for a short gap the decoder makes
+ * up what is missing, partly from the spare copy in the frame after it. */
+static void heard(uint64_t key, int channels, uint64_t lead, int gain, const uint8_t *data, int len, int seq)
 {
     static int16_t pcm[5760 * 2];
     int slot = -1, spare = -1, oerr = 0, start = 0;
@@ -487,26 +585,41 @@ static void heard(uint64_t key, int channels, uint64_t lead, int gain, const uin
         speaker[slot].channels = channels;
         speaker[slot].key = key;
         speaker[slot].write_pos = 0;
+        speaker[slot].seq = -1;
     }
     if (slot >= 0 && speaker[slot].dec) {
+        int gap = seq >= 0 && speaker[slot].seq >= 0 ? (int16_t)(seq - speaker[slot].seq) : 1;
+        if (gap <= 0 && gap > -100) {
+            pthread_mutex_unlock(&lock);
+            return;
+        }
+        speaker[slot].seq = seq;
+        /* (after a pause the stream is behind the playhead and starts afresh: nothing to fill) */
+        if (gap > 1 && gap <= 5 && speaker[slot].write_pos > play_pos)
+            for (int i = 1; i < gap; i++) {
+                int last = i == gap - 1;
+                int n = opus_decode(speaker[slot].dec, last ? data : NULL, last ? len : 0, pcm, OUT_FRAME, last);
+                if (n > 0)
+                    start |= mix(&speaker[slot].write_pos, pcm, n, speaker[slot].channels, lead, gain);
+            }
         int n = opus_decode(speaker[slot].dec, data, len, pcm, 5760, 0);
         if (n > 0)
-            start = mix(&speaker[slot].write_pos, pcm, n, speaker[slot].channels, lead, gain);
+            start |= mix(&speaker[slot].write_pos, pcm, n, speaker[slot].channels, lead, gain);
     }
     pthread_mutex_unlock(&lock);
     if (start)
         start_playback();
 }
 
-void voice_play(uint32_t user, const uint8_t *data, int len)
+void voice_play(uint32_t user, const uint8_t *data, int len, int seq)
 {
-    heard(user, 1, VOICE_LEAD, volume[0], data, len);
+    heard(user, 1, VOICE_LEAD, volume[0], data, len, seq);
 }
 
 void music_play(uint32_t user, const uint8_t *data, int len)
 {
     if (!music_muted)
-        heard((uint64_t)user | 1ull << 40, 2, MUSIC_LEAD, 60 * volume[1] / 100, data, len);
+        heard((uint64_t)user | 1ull << 40, 2, MUSIC_LEAD, 60 * volume[1] / 100, data, len, -1);
 }
 
 void sound_play(const int16_t *in, size_t samples)

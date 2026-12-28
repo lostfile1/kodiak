@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Kodiak</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifest.json">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<form id="login" class="window" autocomplete="on">
+  <h1 class="bar">Kodiak</h1>
+  <div class="inside">
+    <label>Nickname <input id="l-nick" name="nickname" autocomplete="nickname" maxlength="32"></label>
+    <label>Account <input id="l-login" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="empty to join as a guest"></label>
+    <label>Password <input id="l-pass" name="password" type="password" autocomplete="current-password"></label>
+    <p id="l-say" role="alert"></p>
+    <button class="main">Connect</button>
+    <p class="fine">For encrypted private messages, voice, music and games, use the Kodiak program. In a browser, whoever runs this server could read private messages.</p>
+  </div>
+</form>
+
+<div id="app" hidden>
+  <nav id="side" aria-label="Places">
+    <h1 class="bar" id="s-name">Kodiak</h1>
+    <div id="convs"></div>
+    <div class="group">
+      <button data-page="files" class="place">Files</button>
+      <button data-page="news" class="place">News</button>
+      <button data-page="people" class="place narrow">People</button>
+    </div>
+    <div class="group last">
+      <button id="b-sound" class="place" aria-pressed="false">Sounds: off</button>
+      <button id="b-leave" class="place">Disconnect</button>
+    </div>
+  </nav>
+
+  <main>
+    <header class="bar"><button id="b-back" class="narrow" aria-label="Back to the list">&lsaquo;</button><h2 id="title"></h2><span id="tools"></span></header>
+    <div id="lost" role="status" hidden>The connection was lost. Trying again…</div>
+
+    <section id="p-chat" class="page">
+      <p id="topic" hidden></p>
+      <div id="poll" hidden></div>
+      <div id="log" role="log" aria-live="polite" tabindex="0"></div>
+      <p id="typing" aria-live="off"></p>
+      <div id="reply" hidden><span></span><button type="button" aria-label="Stop replying">×</button></div>
+      <form id="say">
+        <button type="button" id="b-pic" title="Send a picture" aria-label="Send a picture">Pic</button>
+        <button type="button" id="b-emoji" title="Emoji" aria-label="Emoji">:)</button>
+        <input id="line" autocomplete="off" enterkeyhint="send" maxlength="2000" aria-label="Message">
+        <button class="main">Send</button>
+      </form>
+      <div id="emoji" hidden></div>
+    </section>
+
+    <section id="p-files" class="page" hidden>
+      <div class="row"><button id="f-up">Up</button><strong id="f-path">/</strong><button id="f-search">Search…</button></div>
+      <p id="f-note" class="fine"></p>
+      <div id="f-list" class="list"></div>
+      <div class="row"><button id="f-put">Upload…</button><button id="f-mkdir">New folder…</button><progress id="f-prog" max="1" value="0" hidden></progress></div>
+    </section>
+
+    <section id="p-news" class="page" hidden>
+      <div id="n-list" class="list"></div>
+      <article id="n-post" hidden></article>
+      <div class="row"><button id="n-new">New post…</button><button id="n-reply" hidden>Reply…</button></div>
+    </section>
+
+    <section id="p-people" class="page" hidden></section>
+  </main>
+
+  <aside id="people" aria-label="People"></aside>
+</div>
+
+<dialog id="dlg"><form method="dialog" class="window"><h2 class="bar"></h2><div class="inside"></div><div class="row end"></div></form></dialog>
+<dialog id="board"><div class="window"><h2 class="bar">Whiteboard</h2><canvas width="640" height="400"></canvas><div class="row"><span id="d-colors"></span><span id="d-widths"></span><button id="d-wipe">Wipe</button><button id="d-close">Close</button></div></div></dialog>
+<input id="pick" type="file" hidden>
+<noscript>Kodiak needs JavaScript to talk to the server.</noscript>
+<script src="/app.js"></script>
+</body>
+</html>

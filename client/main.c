@@ -27,17 +27,23 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <dirent.h>
+#include <openssl/rand.h>
+#include <openssl/sha.h>
 #include "knet.h"
 #include "voice.h"
+#include "crypt.h"
+#include "uvoice.h"
+#include "games.h"
 
-#define KODIAK_VERSION "0.6.0"
+#define KODIAK_VERSION "0.7.0"
 #define PENDING_MAX 4096        /* requests that can be waiting for an answer at once */
 
 enum { TAB_CHAT, TAB_FILES, TAB_NEWS, TAB_XFERS };
 enum { K_NONE, K_USERS, K_FILES, K_DL, K_UL, K_RELOAD_FILES, K_NEWS, K_NEWSGET,
        K_WALK, K_ROOMS, K_ROOMJOIN, K_ROOMCREATE, K_ACCTS, K_RELOAD_ACCTS, K_AVATAR,
        K_QUIET, K_SAY, K_SEARCH, K_INFO, K_HISTORY, K_MEMBERS, K_BANS, K_LOG,
-       K_ASSETS, K_ASSET, K_MUSICGO, K_REJOIN, K_USERINFO, K_BANNER, K_AGREED, K_CONFIG, K_CONFIGSET, K_POLL };
+       K_ASSETS, K_ASSET, K_MUSICGO, K_REJOIN, K_USERINFO, K_BANNER, K_AGREED, K_CONFIG, K_CONFIGSET, K_POLL,
+       K_PMKEY, K_KEYS, K_KEYCHANGED, K_BOARD, K_UDP };
 
 typedef struct {
     uint32_t id, perms;
@@ -53,6 +59,18 @@ typedef struct { uint32_t id, parent; uint64_t time; int depth; char author[64];
 typedef struct { uint32_t txn; int kind; char *a, *b; uint64_t n; } Pending;
 typedef struct { int have, closed, nopt, mine; char q[204], by[100]; char opt[8][84]; uint32_t votes[8]; } PollState;
 typedef struct { char key[40], kind[48], help[200]; char *value; } Setting;
+
+/* What is shown in a chat view, kept so that it can be drawn again after a
+ * message in it was changed or deleted. */
+enum { IT_LINE, IT_NOTE, IT_PIC, IT_HELLO, IT_MOTD, IT_ALERT };
+typedef struct {
+    int kind, emote, mine, edited;
+    unsigned pic;               /* IT_PIC: its number in the picture store */
+    uint64_t id, reply_to, when;
+    char *nick, *text, *quote;
+} Item;
+typedef struct View { WMText *t; Item *it; int n; struct View *next; } View;
+
 typedef struct Room {
     uint32_t id;
     char name[64];
@@ -60,7 +78,10 @@ typedef struct Room {
     WMText *text;
     WMList *list;
     WMTextField *in;
-    WMButton *talk, *bmusic;
+    WMButton *talk, *bmusic, *bdraw, *bmanage;
+    uint32_t owner, slow;       /* who runs it (0: nobody here); seconds between lines */
+    int informed, waiting;      /* waiting: something in it has not been looked at */
+    double drew_at;
     char topic[124];
     char music[128];            /* what is being played into the room, if anything */
     uint32_t dj;
@@ -79,6 +100,7 @@ typedef struct { uint32_t perms; char name[40]; } Acct;
 typedef struct { char name[28]; WMPixmap *pix, *icon; int asked, failed; } Emoji;
 typedef struct { char name[28]; int16_t *pcm; size_t n; int asked; } Snd;
 typedef struct { char path[4096], title[128]; } Track;
+enum { PC_ASK, PC_ON, PC_OFF, PC_CHANGED };     /* a conversation: key not here yet, encrypted, not encrypted, key changed */
 typedef struct PM {
     uint32_t uid;
     char nick[100];
@@ -86,6 +108,10 @@ typedef struct PM {
     WMText *text;
     WMTextField *in;
     WMButton *call;             /* the voice call switch */
+    WMPopUpButton *more;
+    uint8_t key[32];            /* theirs, to encrypt with */
+    int haskey, crypt, waiting;
+    char *held;                 /* typed before their key was here */
     double call_noted, typed_at, typing_until;
     struct PM *next;
 } PM;
@@ -256,6 +282,19 @@ static struct {
     WMHandlerID rc_timer;
     struct { char name[64], pass[64]; } rc_room[16];
 
+    /* messages to pick from; running a room; login keys; voice over UDP */
+    View *views;
+    WMWindow *msgwin, *rmwin, *keywin, *keyhelp;
+    WMList *msglist, *rmlist, *keylist;
+    WMTextField *rmslow, *rmpass, *keypass;
+    WMLabel *rmowner;
+    uint64_t msgids[100]; int nmsgs;
+    uint32_t msgroom, rmroom;
+    uint8_t keys[20][32]; int nkeys;
+    WMButton *fkey, *pf_noise, *pf_echo;
+    int rc_key;
+    WMHandlerID udp_in;
+
     char *alerts[16]; int nalerts, alerting;
     int unread_chat, unread_pm, news_flag;
     int icon_sig;
@@ -326,6 +365,33 @@ static void music_arrivals(void);
 static void queue_xfer(int upload, const char *remote, const char *local, const char *name, uint64_t size);
 static void queue_changed(void);
 static WMPixmap *avatar_pixmap(const uint8_t *rgba, int size);
+static void picture_draw(WMText *t, const Item *it);
+static View *view_of(WMText *t, int make);
+static void view_redraw(View *v);
+static void view_drop(WMText *t);
+static void item_free(Item *it);
+static int msg_command(const char *s, uint32_t room, WMText *t, WMWindow *win);
+static void msgs_fill(void);
+static void msgs_close(WMWidget *w, void *d);
+static int runs_room(const Room *r);
+static void show_manage(WMWidget *w, void *d);
+static void manage_fill(void);
+static void show_board(Room *r);
+static void show_board_btn(WMWidget *w, void *d);
+static void board_left(uint32_t room);
+static PM *find_pm(uint32_t uid);
+static void pm_say(PM *p, const char *text);
+static void pm_ask_key(PM *p);
+static void pm_trust(PM *p);
+static void pm_more(WMWidget *w, void *d);
+static void game_offer(PM *p, int kind);
+static void game_answer(PM *p, int yes);
+static void games_left(uint32_t uid);
+static void keys_close(WMWidget *w, void *d);
+static void keys_reload(void);
+static void udp_stop(void);
+static void perms_buttons(void);
+static void voice_arrived(uint32_t room, uint32_t uid, const uint8_t *d, int len, int seq);
 
 /* ------------------------------------------------------------ small helpers */
 
@@ -412,6 +478,13 @@ static const char *download_dir(void)
     }
     mkdir(dir, 0755);
     return dir;
+}
+
+/* Other Kodiaks (one per server) share the defaults: read what they have
+ * stored since, so that storing ours does not undo it. */
+static void ud_fresh(void)
+{
+    WMSynchronizeUserDefaults(A.ud);
 }
 
 /* ------------------------------------------------------------ requests */
@@ -561,12 +634,44 @@ static void set_urgent(WMWindow *win, int on)
     XFree(h);
 }
 
+/* Which window has the keyboard. The toolkit gives it sometimes to the
+ * window and sometimes to the field inside it, so for one of ours the way
+ * up is followed to the window itself: the one the window manager knows. */
 static Window focus_window(void)
 {
-    Window w = None;
+    static Window last, last_top;
+    static Atom state;
+    Window w = None, root, parent, *kids;
     int revert;
+    unsigned n;
     XGetInputFocus(A.dpy, &w, &revert);
-    return w;
+    if (!A.win || w <= PointerRoot || (w ^ WMWidgetXID(A.win)) & ~0x1fffffUL)
+        return w;                               /* another program's */
+    if (w == last)
+        return last_top;
+    if (!state)
+        state = XInternAtom(A.dpy, "WM_STATE", False);
+    last = last_top = w;
+    for (int up = 0; up < 8; up++) {
+        Atom type = None;
+        int fmt;
+        unsigned long len, left;
+        unsigned char *data = NULL;
+        XGetWindowProperty(A.dpy, w, state, 0, 0, False, AnyPropertyType, &type, &fmt, &len, &left, &data);
+        if (data)
+            XFree(data);
+        if (type != None)
+            return last_top = w;
+        if (!XQueryTree(A.dpy, w, &root, &parent, &kids, &n))
+            break;
+        if (kids)
+            XFree(kids);
+        if (parent == root || parent == None)
+            break;
+        w = parent;
+    }
+    last = None;                                /* not managed (yet): look again next time */
+    return last_top;
 }
 
 /* A small status file lets the wmkodiak dockapp show what is going on. */
@@ -585,7 +690,8 @@ static void write_status_file(void)
     if (tot)
         pct = (int)(done * 100 / tot);
     snprintf(tmp, sizeof tmp, "%s.tmp", A.status_path);
-    FILE *f = fopen(tmp, "w");
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
     if (!f)
         return;
     fprintf(f, "pid=%d\nconnected=%d\nusers=%d\nunread=%d\ntransfers=%d\nprogress=%d\n",
@@ -635,13 +741,17 @@ static void mark_read(void)
     for (PM *p = A.pms; p && A.unread_pm; p = p->next)
         if (fw == WMWidgetXID(p->win)) {
             A.unread_pm = 0;
-            for (PM *q = A.pms; q; q = q->next)
+            for (PM *q = A.pms; q; q = q->next) {
                 set_urgent(q->win, 0);
+                q->waiting = 0;
+            }
             update_status();
         }
     for (Room *r = A.rooms; r; r = r->next)
-        if (fw == WMWidgetXID(r->win))
+        if (fw == WMWidgetXID(r->win)) {
             set_urgent(r->win, 0);
+            r->waiting = 0;
+        }
     if (A.mwin && fw == WMWidgetXID(A.mwin) && A.unread_pm) {
         A.unread_pm = 0;
         set_urgent(A.mwin, 0);
@@ -748,30 +858,152 @@ static void stamp(WMText *t, uint64_t when)
     text_add(t, A.csmall, A.c_dim, ts);
 }
 
-static void chat_line(WMText *t, const char *nick, const char *text, int emote, int mine, uint64_t when)
+static void item_free(Item *it)
 {
-    char buf[160];
+    free(it->nick);
+    free(it->text);
+    free(it->quote);
+}
+
+static View *view_of(WMText *t, int make)
+{
+    View *v;
+    for (v = A.views; v; v = v->next)
+        if (v->t == t)
+            return v;
+    if (!make)
+        return NULL;
+    v = calloc(1, sizeof *v);
+    v->t = t;
+    v->next = A.views;
+    A.views = v;
+    return v;
+}
+
+static void view_drop(WMText *t)
+{
+    for (View **pp = &A.views; *pp; pp = &(*pp)->next)
+        if ((*pp)->t == t) {
+            View *v = *pp;
+            *pp = v->next;
+            for (int i = 0; i < v->n; i++)
+                item_free(&v->it[i]);
+            free(v->it);
+            free(v);
+            return;
+        }
+}
+
+/* Message numbers belong to one connection. */
+static void view_forget_ids(View *v)
+{
+    for (int i = 0; v && i < v->n; i++)
+        v->it[i].id = v->it[i].reply_to = 0;
+}
+
+static void item_draw(WMText *t, const Item *it)
+{
+    char buf[240];
     WMFreezeText(t);
-    stamp(t, when);
-    if (emote) {
-        snprintf(buf, sizeof buf, "* %s ", nick);
-        text_add(t, A.cbold, A.c_emote, buf);
-        text_rich(t, A.cfont, A.c_emote, text);
-    } else {
-        snprintf(buf, sizeof buf, "%s: ", nick);
-        text_add(t, A.cbold, mine ? A.c_me : A.c_nick, buf);
-        text_rich(t, A.cfont, A.c_text, text);
+    if (it->kind == IT_PIC) {
+        picture_draw(t, it);
+        return;
+    }
+    stamp(t, it->when);
+    switch (it->kind) {
+    case IT_NOTE:
+        text_add(t, A.cfont, A.c_dim, it->text);
+        break;
+    case IT_HELLO:
+        text_add(t, A.cbold, A.c_text, "Connected to ");
+        text_add(t, A.cbold, A.c_nick, it->text);
+        break;
+    case IT_MOTD:
+        text_add(t, A.cfont, A.c_emote, it->text);
+        break;
+    case IT_ALERT:
+        text_add(t, A.cbold, A.c_alert, "Server announcement: ");
+        text_add(t, A.cbold, A.c_text, it->text);
+        break;
+    default: {
+        int answer = it->reply_to && it->quote && *it->quote;
+        if (answer) {                           /* what it answers, on a line of its own above it */
+            snprintf(buf, sizeof buf, "> %.200s", it->quote);
+            text_add(t, A.csmall, A.c_dim, buf);
+        }
+        snprintf(buf, sizeof buf, it->emote ? "%s* %s " : "%s%s: ", answer ? "\n    " : "", it->nick);
+        text_add(t, A.cbold, it->emote ? A.c_emote : it->mine ? A.c_me : A.c_nick, buf);
+        text_rich(t, A.cfont, it->emote ? A.c_emote : A.c_text, it->text);
+        if (it->edited)
+            text_add(t, A.csmall, A.c_dim, "  (edited)");
+    }
     }
     text_end(t);
+}
+
+/* Clear a chat view and put everything back, as it is now. */
+static void view_redraw(View *v)
+{
+    int was = text_batch;
+    if (!v)
+        return;
+    text_batch = 1;
+    WMFreezeText(v->t);
+    WMClearText(v->t);
+    WMHangData(v->t, NULL);
+    for (int i = 0; i < v->n; i++)
+        item_draw(v->t, &v->it[i]);
+    text_batch = was;
+    text_end(v->t);
+}
+
+/* Add something to a chat view and show it. */
+static void view_add(WMText *t, const Item *src)
+{
+    View *v = view_of(t, 1);
+    if (v->n >= 1200) {                         /* very long: the oldest go */
+        for (int i = 0; i < 400; i++)
+            item_free(&v->it[i]);
+        memmove(v->it, v->it + 400, sizeof(Item) * (size_t)(v->n - 400));
+        v->n -= 400;
+        view_redraw(v);
+    }
+    if (v->n % 64 == 0)
+        v->it = realloc(v->it, sizeof(Item) * (size_t)(v->n + 64));
+    Item *it = &v->it[v->n++];
+    *it = *src;
+    it->nick = strdup(src->nick ? src->nick : "");
+    it->text = strdup(src->text ? src->text : "");
+    it->quote = src->quote ? strdup(src->quote) : NULL;
+    if (!it->when)
+        it->when = (uint64_t)time(NULL);
+    item_draw(t, it);
+}
+
+static void chat_line(WMText *t, const char *nick, const char *text, int emote, int mine, uint64_t when)
+{
+    Item it = { .kind = IT_LINE, .emote = emote, .mine = mine, .when = when, .nick = (char *)nick, .text = (char *)text };
+    view_add(t, &it);
     log_chat(t, nick, text, emote);
+}
+
+/* A line of the main chat or a room, with its number and what it answers. */
+static void chat_msg(WMText *t, Item *it)
+{
+    it->kind = IT_LINE;
+    view_add(t, it);
+    log_chat(t, it->nick, it->text, it->emote);
+}
+
+static void text_item(WMText *t, int kind, const char *text)
+{
+    Item it = { .kind = kind, .text = (char *)text };
+    view_add(t, &it);
 }
 
 static void text_note(WMText *t, const char *msg)
 {
-    WMFreezeText(t);
-    stamp(t, 0);
-    text_add(t, A.cfont, A.c_dim, msg);
-    text_end(t);
+    text_item(t, IT_NOTE, msg);
 }
 
 static void chat_note(const char *fmt, ...)
@@ -800,6 +1032,8 @@ static void send_chat(void)
             picture_pick(A.win, 0, 0, NULL);
     } else if (!strcmp(s, "/away")) {
         away_toggle();
+        WMSetTextFieldText(A.input, "");
+    } else if (msg_command(s, 0, A.chat, A.win)) {
         WMSetTextFieldText(A.input, "");
     } else if (poll_command(s, 0, A.win)) {
         WMSetTextFieldText(A.input, "");
@@ -960,7 +1194,8 @@ static void pm_layout(void *self, WMNotification *n)
     WMMoveWidget(p->text, 8, 8);
     WMResizeWidget(p->text, w - 16, h - 48);
     WMMoveWidget(p->in, 8, h - 32);
-    WMResizeWidget(p->in, w - 16 - 62, 24);
+    WMResizeWidget(p->in, w - 16 - 150, 24);
+    place(p->more, w - 152, h - 31, 84, 22);
     WMMoveWidget(p->call, w - 62, h - 31);
     WMResizeWidget(p->call, 56, 22);
 }
@@ -976,7 +1211,9 @@ static void pm_close(WMWidget *w, void *data)
     if (p->uid && A.call_uid == p->uid)
         call_end();
     WMRemoveNotificationObserver(p);
+    view_drop(p->text);
     WMDestroyWidget(p->win);
+    free(p->held);
     free(p);
 }
 
@@ -994,15 +1231,17 @@ static void pm_send(void *self, WMNotification *n)
             picture_send(path, 0, p->uid, p->text);
         else
             picture_pick(p->win, 0, p->uid, p->text);
+    } else if (!strcmp(s, "/trust") || !strcmp(s, "/accept") || !strcmp(s, "/decline")) {
+        WMSetTextFieldText(p->in, "");
+        if (s[1] == 't')
+            pm_trust(p);
+        else if (p->uid && need_conn())
+            game_answer(p, s[1] == 'a');
     } else if (*s && need_conn()) {
         if (!find_user(p->uid)) {
             WMRunAlertPanel(A.scr, p->win, "Kodiak", "That user is no longer connected.", "OK", NULL, NULL);
         } else {
-            begin(T_PM_SEND);
-            msg_u32(&rq, F_USER_ID, p->uid);
-            msg_str(&rq, F_TEXT, s);
-            submit(K_NONE, NULL, NULL, 0);
-            chat_line(p->text, A.nick, s, 0, 1, 0);
+            pm_say(p, s);
             WMSetTextFieldText(p->in, "");
         }
     }
@@ -1045,6 +1284,14 @@ static PM *pm_open(uint32_t uid, const char *nick, int focus)
     WMSetButtonText(p->call, "Call");
     WMSetButtonAction(p->call, call_toggle, p);
     WMSetButtonEnabled(p->call, voice_available());
+    p->more = WMCreatePopUpButton(p->win);
+    WMSetPopUpButtonPullsDown(p->more, True);
+    WMSetPopUpButtonText(p->more, "More");
+    WMAddPopUpButtonItem(p->more, "Safety...");
+    WMAddPopUpButtonItem(p->more, "Chess");
+    WMAddPopUpButtonItem(p->more, "Checkers");
+    WMAddPopUpButtonItem(p->more, "Battleship");
+    WMSetPopUpButtonAction(p->more, pm_more, p);
     drop_here(p->text);
     drop_here(p->in);
     WMSetViewNotifySizeChanges(WMWidgetView(p->win), True);
@@ -1070,6 +1317,7 @@ static PM *pm_open(uint32_t uid, const char *nick, int focus)
         WMSetFocusToWidget(p->in);
     p->next = A.pms;
     A.pms = p;
+    pm_ask_key(p);
     return p;
 }
 
@@ -1963,7 +2211,14 @@ static void draw_member(WMList *l, int index, Drawable d, char *text, int state,
 {
     (void)text;
     Room *r = WMGetHangedData(l);
-    paint_user(r && index >= 0 && index < r->nm ? find_user(r->m[index]) : NULL, d, state, rc);
+    User *u = r && index >= 0 && index < r->nm ? find_user(r->m[index]) : NULL;
+    paint_user(u, d, state, rc);
+    if (u && u->id == r->owner) {               /* who runs the room */
+        int w = WMWidthOfString(A.small, "runs it", 7);
+        if (!(u->spoke && now_s() - u->spoke < 0.6) && WMWidthOfString(A.bold, u->nick, strlen(u->nick)) + w + 32 < (int)rc->size.width)
+            WMDrawString(A.scr, d, A.dark, A.small, rc->pos.x + (int)rc->size.width - w - 3,
+                         rc->pos.y + (rc->size.height - (int)WMFontHeight(A.small)) / 2, "runs it", 7);
+    }
 }
 
 static void room_layout(void *self, WMNotification *n)
@@ -1972,7 +2227,9 @@ static void room_layout(void *self, WMNotification *n)
     Room *r = self;
     int w = WMWidgetWidth(r->win), h = WMWidgetHeight(r->win);
     place(r->text, 8, 8, w - 24 - 130, h - 48);
-    place(r->list, w - 138, 8, 130, h - 48);
+    place(r->list, w - 138, 8, 130, h - 80);
+    place(r->bdraw, w - 138, h - 66, 60, 26);
+    place(r->bmanage, w - 74, h - 66, 66, 26);
     place(r->in, 8, h - 32, w - 16 - 152, 24);
     place(r->bmusic, w - 152, h - 33, 78, 26);
     place(r->talk, w - 66, h - 31, 60, 22);
@@ -1986,6 +2243,7 @@ static void room_destroy(Room *r)
     if (*pp)
         *pp = r->next;
     WMRemoveNotificationObserver(r);
+    view_drop(r->text);
     WMDestroyWidget(r->win);
     if (A.talk_room == r->id) {
         mic_close();
@@ -1993,8 +2251,11 @@ static void room_destroy(Room *r)
         ptt_update();
     }
     music_room_gone(r->id);
+    board_left(r->id);
     free(r->m);
     free(r);
+    manage_fill();                              /* closes itself when its room is gone */
+    msgs_fill();
 }
 
 /* Closing a room's window leaves the room. */
@@ -2027,6 +2288,8 @@ static void room_send(void *self, WMNotification *n)
             picture_send(path, r->id, 0, NULL);
         else
             picture_pick(r->win, r->id, 0, NULL);
+    } else if (msg_command(s, r->id, r->text, r->win)) {
+        WMSetTextFieldText(r->in, "");
     } else if (poll_command(s, r->id, r->win)) {
         WMSetTextFieldText(r->in, "");
     } else if (!strncmp(s, "/play ", 6) || !strcmp(s, "/skip") || !strcmp(s, "/stop")) {
@@ -2102,6 +2365,8 @@ static void voice_ready(int fd, int mask, void *data)
         uint32_t person = kind == AUDIO_VOICE ? A.call_uid : 0;
         if (!A.conn || (!room && !person))
             continue;
+        if (kind == AUDIO_VOICE && !uvoice_send(person != 0, person ? person : room, frame, n))
+            goto sent;                          /* over UDP; the connection below is for when that does not work */
         msg_begin(&vb, kind == AUDIO_MUSIC ? T_MUSIC : T_VOICE, 0);
         if (person)
             msg_u32(&vb, F_USER_ID, person);
@@ -2114,6 +2379,7 @@ static void voice_ready(int fd, int mask, void *data)
             snprintf(A.dead_why, sizeof A.dead_why, "The connection to the server was lost.");
             break;
         }
+    sent:;
         User *me = kind == AUDIO_VOICE ? find_user(A.myid) : NULL;
         if (me) {
             int started = now_s() - me->spoke > 0.6;
@@ -2172,6 +2438,13 @@ static Room *room_open(uint32_t id, const char *name)
     r->bmusic = WMCreateCommandButton(r->win);
     WMSetButtonText(r->bmusic, "Music...");
     WMSetButtonAction(r->bmusic, show_music, r);
+    r->bdraw = WMCreateCommandButton(r->win);
+    WMSetButtonText(r->bdraw, "Draw...");
+    WMSetButtonAction(r->bdraw, show_board_btn, r);
+    r->bmanage = WMCreateCommandButton(r->win);
+    WMSetButtonText(r->bmanage, "Manage");
+    WMSetButtonAction(r->bmanage, show_manage, r);
+    WMSetButtonEnabled(r->bmanage, False);
     WMSetViewNotifySizeChanges(WMWidgetView(r->win), True);
     WMAddNotificationObserver(room_layout, r, WMViewSizeDidChangeNotification, WMWidgetView(r->win));
     room_layout(r, NULL);
@@ -2218,6 +2491,9 @@ static void got_room_join(const Msg *m, const char *password)
         msg_get_u32(m, F_PARENT_ID, &r->dj);
         free(playing);
         room_title(r);
+        uint32_t drawn = 0;
+        if (msg_get_u32(m, F_COUNT, &drawn))
+            text_note(r->text, "There is something on the whiteboard. Press Draw... to see it.");
         r->nm = 0;
         while (msg_next(m, &pos, &fid, &d, &l))
             if (fid == F_USER_ID && l == 4) {
@@ -2241,31 +2517,50 @@ static void got_history(const Msg *m)
     size_t pos = 0, l;
     uint16_t id;
     const uint8_t *d;
-    int lines = 0;
+    int lines = 0, have = 0;
+    Item it = { 0 };
     msg_get_u32(m, F_ROOM_ID, &rid);
     Room *r = rid ? find_room(rid) : NULL;
     WMText *t = rid ? (r ? r->text : NULL) : A.chat;
     if (!t)
         return;
     text_batch = 1;
-    while (msg_next(m, &pos, &id, &d, &l)) {
-        if (id != F_LINE || l < 11)
+    for (;;) {                                  /* a LINE, then what is known about it */
+        int more = msg_next(m, &pos, &id, &d, &l);
+        if ((!more || id == F_LINE) && have) {
+            if (!lines++ && !rid)
+                text_note(t, "Earlier:");
+            if (!is_ignored(it.nick))           /* earlier chat is filtered like live chat */
+                chat_msg(t, &it);
+            item_free(&it);
+            memset(&it, 0, sizeof it);
+            have = 0;
+        }
+        if (!more)
+            break;
+        if (id == F_LINE && l >= 11 && 11 + (size_t)rd16(d + 9) <= l && rd16(d + 9) < 100) {
+            size_t nl = rd16(d + 9);
+            it.when = rd64(d);
+            it.emote = d[8] == 1;
+            it.nick = strndup((const char *)d + 11, nl);
+            it.text = strndup((const char *)d + 11 + nl, l - 11 - nl);
+            text_clean(it.nick, 0);
+            text_clean(it.text, 0);
+            have = 1;
+        } else if (!have)
             continue;
-        size_t nl = rd16(d + 9);
-        if (11 + nl > l || nl > 99)
-            continue;
-        char nick[100], *text = malloc(l - 11 - nl + 1);
-        memcpy(nick, d + 11, nl);
-        nick[nl] = 0;
-        memcpy(text, d + 11 + nl, l - 11 - nl);
-        text[l - 11 - nl] = 0;
-        text_clean(nick, 0);
-        text_clean(text, 0);
-        if (!lines++ && !rid)
-            text_note(t, "Earlier:");
-        if (!is_ignored(nick))                  /* earlier chat is filtered like live chat */
-            chat_line(t, nick, text, d[8] == 1, 0, rd64(d));
-        free(text);
+        else if (id == F_MSG_ID && l == 8)
+            it.id = rd64(d);
+        else if (id == F_REPLY_TO && l == 8)
+            it.reply_to = rd64(d);
+        else if (id == F_FLAGS && l == 4) {
+            it.mine = (rd32(d) & LF_MINE) != 0;
+            it.edited = (rd32(d) & LF_EDITED) != 0;
+        } else if (id == F_QUOTE) {
+            free(it.quote);
+            it.quote = strndup((const char *)d, l);
+            text_clean(it.quote, 0);
+        }
     }
     if (r) {
         char note[200];
@@ -2437,6 +2732,7 @@ static void tracker_fetch(WMWidget *w, void *d)
         wfree(addr);
         return;
     }
+    ud_fresh();
     WMSetUDStringForKey(A.ud, addr, "Tracker");
     WMSynchronizeUserDefaults(A.ud);
     wfree(addr);
@@ -2848,6 +3144,7 @@ static void profile_save(WMWidget *w, void *d)
     A.has_pic = A.ed_has;
     memcpy(A.pic, A.ed_pic, AVATAR_BYTES);
     pic_store();
+    ud_fresh();
     WMSetUDStringForKey(A.ud, nick, "Nickname");
     WMSetUDIntegerForKey(A.ud, A.icon, "Icon");
     WMSynchronizeUserDefaults(A.ud);
@@ -2994,6 +3291,7 @@ static void speech_close(WMWidget *w, void *d)
 static void speech_store(void)
 {
     char *cmd = field(A.scmd);
+    ud_fresh();
     WMSetUDStringForKey(A.ud, WMGetButtonSelected(A.son) ? "YES" : "NO", "Speak");
     WMSetUDStringForKey(A.ud, *cmd ? cmd : "zack", "SpeakCommand");
     WMSynchronizeUserDefaults(A.ud);
@@ -3875,6 +4173,7 @@ static void sound_to_chat(WMWidget *w, void *d)
 static void sounds_toggle(WMWidget *w, void *d)
 {
     (void)d;
+    ud_fresh();
     WMSetUDStringForKey(A.ud, WMGetButtonSelected((WMButton *)w) ? "YES" : "NO", "Sounds");
     WMSynchronizeUserDefaults(A.ud);
 }
@@ -4117,6 +4416,7 @@ static void music_mute(WMWidget *w, void *d)
     (void)d;
     int muted = WMGetButtonSelected((WMButton *)w);
     music_set_muted(muted);
+    ud_fresh();
     WMSetUDStringForKey(A.ud, muted ? "YES" : "NO", "MuteMusic");
     WMSynchronizeUserDefaults(A.ud);
 }
@@ -4221,6 +4521,8 @@ static void music_room_gone(uint32_t id)
 
 #include "comfort.inc"
 #include "social.inc"
+#include "extra.inc"
+#include "play.inc"
 
 /* ------------------------------------------------------------ replies and events */
 
@@ -4419,6 +4721,9 @@ static void on_reply(const Msg *m, Pending *p)
             walk_reply(NULL, p->a, p->b, (int)p->n);
         else if (p->kind == K_QUIET || p->kind == K_POLL || p->kind == K_BANNER) {
             /* expected to fail sometimes (a folder that is already there, an older server) */
+        } else if (p->kind == K_UDP) {          /* an older server, or switched off there */
+        } else if (p->kind == K_PMKEY) {
+            got_pm_key(NULL, (uint32_t)p->n);
         } else if (p->kind == K_ASSET) {
             asset_failed((int)p->n, p->a);
         } else if (p->kind == K_ASSETS) {       /* an older server: no emoji, but there is still history */
@@ -4468,6 +4773,15 @@ static void on_reply(const Msg *m, Pending *p)
     case K_ROOMJOIN: got_room_join(m, p->a); break;
     case K_REJOIN: got_rejoin(m); break;
     case K_USERINFO: got_user_info(m); break;
+    case K_PMKEY: got_pm_key(m, (uint32_t)p->n); break;
+    case K_KEYS: got_keys(m); break;
+    case K_KEYCHANGED:
+        if (p->a)
+            alert("%s", p->a);
+        keys_reload();
+        break;
+    case K_BOARD: got_board(m, (uint32_t)p->n); break;
+    case K_UDP: got_udp(m); break;
     case K_BANNER: got_banner(m, (int)p->n); break;
     case K_AGREED: after_login(); break;
     case K_CONFIG: got_settings(m); break;
@@ -4560,17 +4874,25 @@ static void on_frame(const Msg *m, void *ud)
         int emote = d && l == 1 && d[0] == 1;
         Room *room = rid ? find_room(rid) : NULL;
         typing_clear(uid, room, NULL);
+        char *quote = msg_dup_str(m, F_QUOTE);
+        text_clean(quote, 0);
+        Item it = { .emote = emote, .mine = uid == A.myid, .when = when, .nick = nick, .text = text, .quote = quote };
+        msg_get_u64(m, F_MSG_ID, &it.id);
+        msg_get_u64(m, F_REPLY_TO, &it.reply_to);
+        if (rid ? room != NULL : 1)
+            chat_msg(room ? room->text : A.chat, &it);
+        free(quote);
+        if (A.msgwin && A.msgroom == rid)
+            msgs_fill();
         if (rid) {
-            if (room) {
-                chat_line(room->text, nick, text, emote, uid == A.myid, when);
-                if (uid != A.myid && focus_window() != WMWidgetXID(room->win))
-                    set_urgent(room->win, 1);
+            if (room && uid != A.myid && focus_window() != WMWidgetXID(room->win)) {
+                set_urgent(room->win, 1);
+                room->waiting = 1;
             }
             free(nick);
             free(text);
             break;
         }
-        chat_line(A.chat, nick, text, emote, uid == A.myid, when);
         if (uid != A.myid && A.nick[0] && strcasestr(text, A.nick)) {
             speak("%s says %s", nick, text);            /* someone mentioned you */
             play_named("mention");
@@ -4583,17 +4905,21 @@ static void on_frame(const Msg *m, void *ud)
         break;
     }
     case E_PM: {
-        char *nick = msg_dup_str(m, F_NICK), *text = msg_dup_str(m, F_TEXT);
+        char *nick = msg_dup_str(m, F_NICK), *text;
         text_clean(nick, 0);
         uint64_t when = 0;
         msg_get_u64(m, F_TIME, &when);
         if (ignored_id(uid) || is_ignored(nick)) {
             free(nick);
-            free(text);
             break;
         }
         PM *p = pm_open(uid, nick, 0);
         typing_clear(uid, NULL, p);
+        if (!(text = pm_text(m, p, &when))) {
+            free(nick);
+            break;
+        }
+        text_clean(text, 1);
         chat_line(p->text, nick, text, 0, 0, when);
         speak("Message from %s. %s", nick, text);
         play_named("message");
@@ -4601,6 +4927,7 @@ static void on_frame(const Msg *m, void *ud)
             if (!A.unread_pm)
                 chat_note("Private message from %s. Double-click their name to open it.", nick);
             A.unread_pm++;
+            p->waiting = 1;
             set_urgent(p->win, 1);
         }
         free(nick);
@@ -4644,7 +4971,51 @@ static void on_frame(const Msg *m, void *ud)
                 break;
             }
         fill_users();
+        games_left(uid);
         break;
+    case E_CHAT_EDIT:
+    case E_CHAT_DELETE: {
+        uint32_t rid = 0;
+        uint64_t id = 0;
+        char *text = m->type == E_CHAT_EDIT ? msg_dup_str(m, F_TEXT) : NULL;
+        msg_get_u32(m, F_ROOM_ID, &rid);
+        msg_get_u64(m, F_MSG_ID, &id);
+        if (text)
+            text_clean(text, 0);
+        if (id)
+            msg_changed(rid, id, text);
+        free(text);
+        break;
+    }
+    case E_PERMS: got_perms(m); break;
+    case E_ROOM_INFO: got_room_info(m, uid); break;
+    case E_DRAW: got_stroke(m, uid); break;
+    case E_DRAW_CLEAR: got_wipe(m, uid); break;
+    case E_GAME: got_game(m, uid); break;
+    case E_MUTED: {
+        uint32_t rid = 0;
+        char *text = msg_dup_str(m, F_TEXT);
+        msg_get_u32(m, F_ROOM_ID, &rid);
+        Room *r = rid ? find_room(rid) : NULL;
+        text_clean(text, 0);
+        if (!rid || r)
+            text_note(r ? r->text : A.chat, text);
+        free(text);
+        break;
+    }
+    case E_ROOM_KICKED: {
+        uint32_t rid = 0;
+        char *text = msg_dup_str(m, F_TEXT);
+        msg_get_u32(m, F_ROOM_ID, &rid);
+        Room *r = find_room(rid);
+        text_clean(text, 0);
+        if (r) {
+            alert("%s: %s", r->name, text);
+            room_destroy(r);
+        }
+        free(text);
+        break;
+    }
     case E_MAIL: {
         char *from = msg_dup_str(m, F_AUTHOR), *text = msg_dup_str(m, F_TEXT);
         uint64_t when = 0;
@@ -4685,30 +5056,17 @@ static void on_frame(const Msg *m, void *ud)
         snprintf(note, sizeof note, "%s %s the room", u ? u->nick : "Someone", m->type == E_ROOM_JOIN ? "joined" : "left");
         text_note(r->text, note);
         room_fill(r);
+        if (A.rmroom == rid)
+            manage_fill();
         break;
     }
     case E_VOICE: {
         uint32_t rid = 0, vflags = 0;
         msg_get_u32(m, F_ROOM_ID, &rid);
         msg_get_u32(m, F_FLAGS, &vflags);
-        Room *r = find_room(rid);
-        User *u = find_user(uid);
         d = msg_get(m, F_AUDIO, &l);
-        if (d && l && (vflags & FL_PRIVATE)) {
-            call_heard(uid, d, l);              /* a call from one person, not a room */
-            break;
-        }
-        if (!r || !d || !l || ignored_id(uid))
-            break;
-        voice_play(uid, d, (int)l);
-        if (u) {
-            int started = now_s() - u->spoke > 0.6;
-            u->spoke = A.last_voice = now_s();
-            if (started) {                          /* show that they started talking */
-                WMRedisplayWidget(r->list);
-                WMRedisplayWidget(A.users);
-            }
-        }
+        if (d && l && (rid || (vflags & FL_PRIVATE)))
+            voice_arrived(vflags & FL_PRIVATE ? 0 : rid, uid, d, (int)l, -1);
         break;
     }
     case E_MUSIC: {
@@ -4791,12 +5149,8 @@ static void on_frame(const Msg *m, void *ud)
         break;
     case E_BROADCAST: {
         char *text = msg_dup_str(m, F_TEXT);
-        WMFreezeText(A.chat);
-        stamp(A.chat, 0);
         play_named("announce");
-        text_add(A.chat, A.cbold, A.c_alert, "Server announcement: ");
-        text_add(A.chat, A.cbold, A.c_text, text);
-        text_end(A.chat);
+        text_item(A.chat, IT_ALERT, text);
         free(text);
         break;
     }
@@ -4850,8 +5204,13 @@ static void disconnect(const char *why)
         return;
     WMDeleteInputHandler(A.in);
     A.in = NULL;
+    udp_stop();
     conn_close(A.conn);
     A.conn = NULL;
+    games_left(0);
+    view_forget_ids(view_of(A.chat, 0));
+    keys_close(NULL, NULL);
+    msgs_close(NULL, NULL);
     for (int i = 0; i < PENDING_MAX; i++)
         if (A.pend[i].txn) {
             free(A.pend[i].a);
@@ -4863,6 +5222,8 @@ static void disconnect(const char *why)
     for (PM *p = A.pms; p; p = p->next)
         if (p->uid) {
             p->uid = 0;
+            free(p->held);
+            p->held = NULL;
             WMSetButtonSelected(p->call, False);
             text_note(p->text, "Disconnected. This conversation has ended.");
         }
@@ -4909,6 +5270,7 @@ static void disconnect(const char *why)
 static int check_fingerprint(const char *host, int port, const uint8_t *fp)
 {
     char key[300], text[96], msg[700];
+    ud_fresh();
     fp_text(fp, text);
     snprintf(key, sizeof key, "%s:%d", host, port);
     WMPropList *known = WMGetUDObjectForKey(A.ud, "KnownServers");
@@ -4968,13 +5330,25 @@ static void after_login(void)
     reload_news();
     send_about();
     poll_ask(0);
+    begin(T_UDP_OPEN);
+    submit(K_UDP, NULL, NULL, 0);
+}
+
+/* What the buttons allow, from the permissions we have. */
+static void perms_buttons(void)
+{
+    WMSetButtonEnabled(A.bkick, (A.perms & P_KICK) != 0);
+    WMSetButtonEnabled(A.bndel, (A.perms & P_NEWS_DELETE) != 0);
+    WMSetButtonEnabled(A.bdel, (A.perms & P_DELETE) != 0);
+    for (Room *r = A.rooms; r; r = r->next)
+        WMSetButtonEnabled(r->bmanage, runs_room(r));
 }
 
 /* Connect and log in. Normally problems are shown in a panel and the
  * result is 1 or 0. "quiet" is for coming back by itself after a dropped
  * connection: nothing is shown for a server that cannot be reached (0, try
  * again later); anything that trying again will not fix is shown and
- * answered with -1. */
+ * answered with -1. No password (NULL): log in with this computer's key. */
 static int do_connect(const char *host, int port, const char *login, const char *pass, const char *nick, int quiet)
 {
     WMWindow *owner = A.cwin ? A.cwin : A.win;
@@ -5000,10 +5374,16 @@ static int do_connect(const char *host, int port, const char *login, const char 
     }
     Buf b = { 0 }, store = { 0 };
     Msg m;
+    crypt_use_server(conn_fingerprint(c));
     msg_begin(&b, T_LOGIN, 1);
     msg_u16(&b, F_VERSION, K_VERSION);
     msg_str(&b, F_LOGIN, login);
-    msg_str(&b, F_PASSWORD, pass);
+    if (pass)
+        msg_str(&b, F_PASSWORD, pass);
+    else
+        crypt_login(c, &b, login);              /* without a usable key the server says no, and why */
+    if (crypt_pubkey())
+        msg_put(&b, F_PUBKEY, crypt_pubkey(), 32);
     msg_str(&b, F_NICK, nick);
     msg_u16(&b, F_ICON, A.has_pic ? ICON_CUSTOM : (uint16_t)A.icon);
     if (A.has_pic)
@@ -5052,22 +5432,14 @@ static int do_connect(const char *host, int port, const char *login, const char 
     conn_set_nonblocking(c);
     A.in = WMAddInputHandler(conn_fd(c), WIReadMask, net_ready, NULL);
 
-    WMFreezeText(A.chat);
-    stamp(A.chat, 0);
-    text_add(A.chat, A.cbold, A.c_text, "Connected to ");
-    text_add(A.chat, A.cbold, A.c_nick, A.server);
-    if (*motd) {
-        stamp(A.chat, 0);
-        text_add(A.chat, A.cfont, A.c_emote, motd);
-    }
-    text_end(A.chat);
+    text_item(A.chat, IT_HELLO, A.server);
+    if (*motd)
+        text_item(A.chat, IT_MOTD, motd);
     free(name);
     free(motd);
     buf_free(&store);
 
-    WMSetButtonEnabled(A.bkick, (A.perms & P_KICK) != 0);
-    WMSetButtonEnabled(A.bndel, (A.perms & P_NEWS_DELETE) != 0);
-    WMSetButtonEnabled(A.bdel, (A.perms & P_DELETE) != 0);
+    perms_buttons();
     A.must_agree = (flags & FL_MUST_AGREE) != 0;
     if (flags & FL_WELCOME) {
         begin(T_BANNER_GET);            /* shown in a window; see got_banner() */
@@ -5129,6 +5501,7 @@ static void bm_store(WMPropList *arr)
 static void bm_save(WMWidget *w, void *d)
 {
     (void)w; (void)d;
+    ud_fresh();
     char *name = field(A.fname), *host = field(A.fhost), *port = field(A.fport), *login = field(A.flogin);
     if (!*host) {
         WMRunAlertPanel(A.scr, A.cwin, "Bookmark", "Enter the server's address first.", "OK", NULL, NULL);
@@ -5161,6 +5534,7 @@ static void bm_save(WMWidget *w, void *d)
 static void bm_remove(WMWidget *w, void *d)
 {
     (void)w; (void)d;
+    ud_fresh();
     WMPropList *old = bookmarks();
     int row = WMGetListSelectedItemRow(A.bmlist);
     if (!old || row < 0)
@@ -5193,9 +5567,11 @@ static void connect_go(WMWidget *w, void *d)
     } else {
         if (p <= 0 || p > 65535)
             p = K_DEFAULT_PORT;
+        ud_fresh();
         WMSetUDStringForKey(A.ud, nick, "Nickname");
+        WMSetUDStringForKey(A.ud, WMGetButtonSelected(A.fkey) ? "YES" : "NO", "KeyLogin");
         WMSynchronizeUserDefaults(A.ud);
-        if (do_connect(host, p, login, pass, nick, 0) == 1)
+        if (do_connect(host, p, login, WMGetButtonSelected(A.fkey) && *login && !*pass ? NULL : pass, nick, 0) == 1)
             connect_close(NULL, NULL);
     }
     memset(pass, 0, strlen(pass));
@@ -5206,7 +5582,7 @@ static void bm_double(WMWidget *w, void *d)
 {
     bm_select(w, d);
     char *login = field(A.flogin);
-    if (!*login)                /* guest bookmarks connect straight away */
+    if (!*login || WMGetButtonSelected(A.fkey))         /* no password to wait for */
         connect_go(NULL, NULL);
     else
         WMSetFocusToWidget(A.fpass);
@@ -5260,7 +5636,7 @@ static void show_connect(WMWidget *w, void *d)
     char *nick = WMGetUDStringForKey(A.ud, "Nickname");
     A.cwin = WMCreateWindowWithStyle(A.scr, "connect", WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask);
     WMSetWindowTitle(A.cwin, "Connect to Server");
-    WMResizeWidget(A.cwin, 484, 262);
+    WMResizeWidget(A.cwin, 484, 288);
     WMSetWindowCloseAction(A.cwin, connect_close, NULL);
 
     WMLabel *l = WMCreateLabel(A.cwin);
@@ -5270,14 +5646,14 @@ static void show_connect(WMWidget *w, void *d)
     WMResizeWidget(l, 150, 18);
     A.bmlist = WMCreateList(A.cwin);
     WMMoveWidget(A.bmlist, 12, 28);
-    WMResizeWidget(A.bmlist, 156, 188);
+    WMResizeWidget(A.bmlist, 156, 214);
     WMSetListAction(A.bmlist, bm_select, NULL);
     WMSetListDoubleAction(A.bmlist, bm_double, NULL);
     WMButton *b = button(A.cwin, "Save", bm_save);
-    WMMoveWidget(b, 12, 224);
+    WMMoveWidget(b, 12, 250);
     WMResizeWidget(b, 74, 26);
     b = button(A.cwin, "Remove", bm_remove);
-    WMMoveWidget(b, 94, 224);
+    WMMoveWidget(b, 94, 250);
     WMResizeWidget(b, 74, 26);
 
     A.fname = row(A.cwin, "Name:", 28, "");
@@ -5292,13 +5668,18 @@ static void show_connect(WMWidget *w, void *d)
     WMSetLabelText(l, "Leave Login empty to join as a guest.");
     WMSetLabelFont(l, A.small);
     WMSetLabelTextColor(l, A.dark);
-    WMMoveWidget(l, 260, 204);
+    WMMoveWidget(l, 260, 228);
     WMResizeWidget(l, 214, 16);
+    A.fkey = WMCreateSwitchButton(A.cwin);
+    WMSetButtonText(A.fkey, "Use this computer's key");
+    WMSetButtonSelected(A.fkey, pref_yes("KeyLogin", 0));
+    WMSetBalloonTextForView("Log in without the password, once the key was added in Server, Login Keys.", WMWidgetView(A.fkey));
+    place(A.fkey, 260, 206, 214, 20);
 
-    place(button(A.cwin, "Connect", connect_go), 402, 224, 68, 26);
-    place(button(A.cwin, "Cancel", connect_close), 328, 224, 68, 26);
-    place(button(A.cwin, "Register", register_go), 254, 224, 68, 26);
-    place(button(A.cwin, "Find...", show_tracker), 180, 224, 68, 26);
+    place(button(A.cwin, "Connect", connect_go), 402, 250, 68, 26);
+    place(button(A.cwin, "Cancel", connect_close), 328, 250, 68, 26);
+    place(button(A.cwin, "Register", register_go), 254, 250, 68, 26);
+    place(button(A.cwin, "Find...", show_tracker), 180, 250, 68, 26);
 
     bm_fill();
     WMRealizeWidget(A.cwin);
@@ -5349,7 +5730,8 @@ static void broadcast(void)
 
 enum { M_ABOUT = 1, M_CONNECT, M_DISCONNECT, M_NICK, M_BROADCAST, M_FOLDER, M_HIDE, M_QUIT,
        M_FIND, M_ROOMS, M_ACCOUNTS, M_MEMBERS, M_PASSWD, M_BANS, M_LOG, M_SPEECH, M_ASSETS, M_MUSIC,
-       M_PREFS, M_LOGSEARCH, M_AWAY, M_USERINFO, M_IGNORE, M_PICTURE, M_POLL, M_WELCOME, M_SETTINGS, M_TAB = 100 };
+       M_PREFS, M_LOGSEARCH, M_AWAY, M_USERINFO, M_IGNORE, M_PICTURE, M_POLL, M_WELCOME, M_SETTINGS,
+       M_ANOTHER, M_KEYS, M_MSGS, M_MUTE, M_KEYBOARD, M_TAB = 100 };
 
 static void menu_action(void *data, int code, Time t)
 {
@@ -5369,6 +5751,11 @@ static void menu_action(void *data, int code, Time t)
     case M_WELCOME: welcome_menu(); break;
     case M_SETTINGS: show_settings(NULL, NULL); break;
     case M_NICK: show_profile(NULL, NULL); break;
+    case M_ANOTHER: another_server(); break;
+    case M_KEYS: show_keys(); break;
+    case M_MSGS: show_msgs(); break;
+    case M_MUTE: user_mute(); break;
+    case M_KEYBOARD: shortcuts_help(); break;
     case M_FIND: show_tracker(NULL, NULL); break;
     case M_ROOMS: show_rooms(NULL, NULL); break;
     case M_ACCOUNTS: show_accounts(NULL, NULL); break;
@@ -5408,15 +5795,18 @@ static void make_menu(void)
     WMMenuAddItem(menu, "Info...", menu_action, (void *)M_ABOUT, NULL, NULL);
     WMMenuAddItem(server, "Connect...", menu_action, (void *)M_CONNECT, NULL, NULL);
     WMMenuAddItem(server, "Find Servers...", menu_action, (void *)M_FIND, NULL, NULL);
+    WMMenuAddItem(server, "Another Server...", menu_action, (void *)M_ANOTHER, NULL, NULL);
     WMMenuAddItem(server, "Disconnect", menu_action, (void *)M_DISCONNECT, NULL, NULL);
     WMMenuAddItem(server, "Rooms...", menu_action, (void *)M_ROOMS, NULL, NULL);
     WMMenuAddItem(server, "Members...", menu_action, (void *)M_MEMBERS, NULL, NULL);
     WMMenuAddItem(server, "Change Password...", menu_action, (void *)M_PASSWD, NULL, NULL);
+    WMMenuAddItem(server, "Login Keys...", menu_action, (void *)M_KEYS, NULL, NULL);
     WMMenuAddItem(server, "Welcome Text...", menu_action, (void *)M_WELCOME, NULL, NULL);
     WMMenu *chat = WMMenuCreate(A.wmapp, "Chat");
     WMMenuAddItem(chat, "Away", menu_action, (void *)M_AWAY, NULL, NULL);
     WMMenuAddItem(chat, "User Info...", menu_action, (void *)M_USERINFO, NULL, NULL);
     WMMenuAddItem(chat, "Ignore User", menu_action, (void *)M_IGNORE, NULL, NULL);
+    WMMenuAddItem(chat, "Messages...", menu_action, (void *)M_MSGS, NULL, NULL);
     WMMenuAddItem(chat, "Send Picture...", menu_action, (void *)M_PICTURE, NULL, NULL);
     WMMenuAddItem(chat, "Poll...", menu_action, (void *)M_POLL, NULL, NULL);
     WMMenuAddItem(chat, "Search Chat Logs...", menu_action, (void *)M_LOGSEARCH, NULL, NULL);
@@ -5424,6 +5814,7 @@ static void make_menu(void)
     WMMenuAddItem(admin, "Server Settings...", menu_action, (void *)M_SETTINGS, NULL, NULL);
     WMMenuAddItem(admin, "Accounts...", menu_action, (void *)M_ACCOUNTS, NULL, NULL);
     WMMenuAddItem(admin, "Bans...", menu_action, (void *)M_BANS, NULL, NULL);
+    WMMenuAddItem(admin, "Mute User...", menu_action, (void *)M_MUTE, NULL, NULL);
     WMMenuAddItem(admin, "Server Log...", menu_action, (void *)M_LOG, NULL, NULL);
     WMMenuAddItem(admin, "Announcement...", menu_action, (void *)M_BROADCAST, NULL, NULL);
     WMMenuAddSubmenu(menu, "Server", server);
@@ -5440,6 +5831,7 @@ static void make_menu(void)
     WMMenuAddItem(menu, "Speech...", menu_action, (void *)M_SPEECH, NULL, NULL);
     WMMenuAddItem(menu, "Download Folder...", menu_action, (void *)M_FOLDER, NULL, NULL);
     WMMenuAddItem(menu, "Preferences...", menu_action, (void *)M_PREFS, NULL, NULL);
+    WMMenuAddItem(menu, "Keyboard...", menu_action, (void *)M_KEYBOARD, NULL, NULL);
     WMMenuAddItem(menu, "Hide", menu_action, (void *)M_HIDE, NULL, "h");
     WMMenuAddItem(menu, "Quit", menu_action, (void *)M_QUIT, NULL, "q");
     WMAppSetMainMenu(A.wmapp, menu);
@@ -5644,6 +6036,8 @@ static void tick(void *data)
         for (Room *r = A.rooms; r; r = r->next)
             WMRedisplayWidget(r->list);
     }
+    if (A.udp_in)
+        uvoice_tick();
     away_tick();
     typing_tick();
     mark_read();
@@ -5789,9 +6183,9 @@ int main(int argc, char **argv)
 
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (rt && *rt)
-        snprintf(A.status_path, sizeof A.status_path, "%s/kodiak.status", rt);
+        snprintf(A.status_path, sizeof A.status_path, "%s/kodiak.%d.status", rt, (int)getpid());
     else
-        snprintf(A.status_path, sizeof A.status_path, "/tmp/kodiak-%d.status", (int)getuid());
+        snprintf(A.status_path, sizeof A.status_path, "/tmp/kodiak-%d.%d.status", (int)getuid(), (int)getpid());
 
     if (pipe(A.xpipe) || pipe(A.sigpipe) || pipe(A.vpipe))
         return 1;
@@ -5804,6 +6198,12 @@ int main(int argc, char **argv)
         char *muted = WMGetUDStringForKey(WMGetStandardUserDefaults(), "MuteMusic");
         music_set_muted(muted && !strcasecmp(muted, "YES"));
         audio_levels();
+        voice_clean(pref_yes("NoiseSuppression", 1), pref_yes("EchoCancellation", 1));
+    }
+    {
+        char why[300];
+        if (crypt_init(why, sizeof why))
+            alert("Private messages cannot be encrypted: %s", why);
     }
     for (int i = 0; i < 2; i++) {
         fcntl(A.xpipe[i], F_SETFL, O_NONBLOCK);
@@ -5862,6 +6262,8 @@ int main(int argc, char **argv)
             continue;
         if (ev.type == KeyPress || ev.type == ButtonPress)
             user_active();
+        if (key_event(&ev))
+            continue;
         if (!A.wmapp || !WMProcessEvent(A.wmapp, &ev))
             WMHandleEvent(&ev);
     }

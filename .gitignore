@@ -7,3 +7,5 @@ tests/kfuzz
 client/kodiak-cli
 packaging/out/
 client/kodiak-dj
+tests/ktest7
+tests/kgames

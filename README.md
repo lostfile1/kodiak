@@ -2,9 +2,10 @@
 
 A modern take on Haxial KDX for Window Maker: one small server your friends
 connect to for **chat rooms with voice and music, private messages, file
-sharing, a threaded news board, and your own emoji and sounds**. The client is written in WINGs (Window Maker's own
-toolkit); there is also a dockapp, a terminal client, and a tracker for
-finding servers.
+sharing, a threaded news board, a shared whiteboard, games, and your own
+emoji and sounds**. The client is written in WINGs (Window Maker's own
+toolkit); there is also a dockapp, a terminal client, a client that runs in
+a browser (phones included), and a tracker for finding servers.
 
 "Kodiak" is a working name. It is a new program with a new protocol; it does
 not talk to original KDX servers or clients.
@@ -18,6 +19,7 @@ not talk to original KDX servers or clients.
 | `kodiak-cli`, the terminal client and bot | `client/cli.c` | C, OpenSSL |
 | `kodiak-dj`, a radio for a room | `client/dj.c` | C, OpenSSL, Opus |
 | `wmkodiak`, the dockapp | `dockapp/` | C, plain Xlib |
+| the browser client, served by `kodiakd` | `server/web/` | HTML, CSS, JavaScript, no libraries |
 | Protocol specification | `doc/PROTOCOL.md` | |
 | Tests | `tests/` | C, shell |
 
@@ -26,7 +28,8 @@ not talk to original KDX servers or clients.
 Debian or Ubuntu:
 
     sudo apt install build-essential pkg-config libwings-dev libwmaker-dev \
-                     libx11-dev libxext-dev libssl-dev libopus-dev libasound2-dev
+                     libx11-dev libxext-dev libssl-dev libopus-dev libasound2-dev \
+                     libspeexdsp-dev
     # plus Rust (https://rustup.rs) for the server
 
     make            # client, terminal client, dockapp, then the server
@@ -35,7 +38,8 @@ Debian or Ubuntu:
 Each part also builds alone (`make server`, `make client`, `make dockapp`), so
 a machine that only runs the server needs nothing from X. Without
 `libopus-dev` and `libasound2-dev` the client still builds, just without
-voice, music and sounds. Playing music into a room (not listening to it) also
+voice, music and sounds; without `libspeexdsp-dev` voice has no noise
+suppression or echo cancellation. Playing music into a room (not listening to it) also
 needs `ffmpeg` installed, as do sounds added from anything but WAV files and
 the room radio.
 
@@ -71,11 +75,16 @@ From the Debian package the server runs as a service instead:
 | `require_agreement` | false | nobody can do anything until they have accepted the welcome text |
 | `download_kbps`, `upload_kbps` | 0 (none) | speed limit for each transfer, in kB/s |
 | `history_lines` | 100 | main-chat lines shown to people who join later |
+| `slow_seconds` | 0 (off) | in the main chat, each person may say one line in this many seconds |
+| `blocked_words` | empty | words replaced by stars, separated by commas or spaces; `word*` also covers what begins with it |
+| `udp_voice` | true | voice over UDP (the same port number as the server), with TCP as the fallback |
+| `web_port` | 0 (off) | serve the browser client on this port, over HTTPS |
+| `web_cert`, `web_key` | empty | a certificate and key (PEM) for the browser client; without them it uses the server's own |
 | `max_upload_bytes` | 8 GB | largest single upload |
 | `upload_quota_mb` | 0 (none) | megabytes each account may upload in total |
 | `trackers`, `public_host`, `tracker_password` | | see Trackers |
 
-Special folders go at the end of the file:
+Special folders go at the end of the file, after every other setting:
 
     [[folders]]
     path = "Uploads"
@@ -90,6 +99,34 @@ Special folders go at the end of the file:
     expire_days = 14      # files here are deleted two weeks after they arrived
 
 "Administrator" for files means an account that may delete files.
+
+### The browser client
+
+    web_port = 10780
+
+in `config.toml`, a restart, and `https://your.server:10780/` is a Kodiak
+client for people without Window Maker: chat, rooms, private messages,
+files, news, people, polls, pictures, emoji, sounds and the whiteboard. It
+is made for phones too, and "Add to Home Screen" gives it an icon.
+
+With the server's own certificate a browser shows a warning that visitors
+have to accept once. For an address with no warning, get a certificate (from
+Let's Encrypt, say) and point `web_cert` and `web_key` at it; the server
+must be able to read both, and needs a restart when they are renewed.
+
+It cannot do what needs a program of your own: voice, music, games, key
+login, and **encrypted private messages**. The page comes from the server,
+so whoever runs the server could always read what is typed into it; the
+page says so in every private conversation.
+
+### Backup and restore
+
+    kodiakd backup kodiak-backup.tar.gz                # accounts, settings, news, history, emoji, certificate
+    kodiakd backup kodiak-backup.tar.gz --with-files   # and the shared files
+    kodiakd restore kodiak-backup.tar.gz               # into --data DIR; what was there is kept beside it
+
+The backup holds the server's private key and the password hashes, so it is
+written readable by you alone. Keep it that way.
 
 ### Accounts, bans and the log
 
@@ -110,6 +147,13 @@ Once you have one administrator, the rest is done from the client's
   to switch it. Changes apply at once and are written to `config.toml`
   (comments in that file are not kept). The address, port, trackers and
   folder rules are still set in the file.
+
+Changes to what someone may do reach them at once, without a new login.
+
+**Keeping order.** Mute User in the Administer menu silences someone for as
+many minutes as you like (they can still write to one person). Moderators
+may delete anyone's message; people may change and delete their own. Slow
+mode and blocked words are in Server Settings.
 
 The command line still works while the server is stopped: `kodiakd user list
 | add NAME [--admin] [--perms N] | passwd NAME | perms NAME N | del NAME`.
@@ -144,11 +188,37 @@ entry as `"host:port#FINGERPRINT"`.
 * **Chat**: type and press Return. `/me waves` sends an action. Recent
   history is shown when you join. Double-click a name to send a private
   message.
+* **Several servers**: Another Server in the Server menu opens a second
+  Kodiak beside the first, with its own windows and icon, connected
+  wherever you like. The dockapp adds them all up.
+* **Changing what you said**: press Up in an empty line, or type `/edit
+  new text`; `/delete` takes your last line back, and `/reply text` answers
+  the last thing said. F2 (Messages in the Chat menu) lists recent messages
+  to do any of these to.
+* **Keys**: Tab finishes a name or `:emoji:`; F2 to F6 and Ctrl+1 to 4 get
+  around. Keyboard in the menu lists them.
+* **Encrypted private messages**: the title of a message window says
+  `[encrypted]` when only the two of you can read it, and `[not encrypted]`
+  when the other side is a browser or an older version. More, Safety gives
+  a number that is the same for both when nobody is in between: compare it
+  once, by phone say. If someone's key changes, Kodiak warns and sends
+  nothing until you type `/trust`.
+* **Logging in with a key**: Server, Login Keys, type your password once and
+  press Add This Computer; from then on tick "Use this computer's key" in
+  the connect window. The key is in `~/.config/kodiak/identity`; anyone who
+  can read that file can use it, so guard it like an SSH key.
 * **Rooms**: "Rooms..." lists the rooms. Join one or make your own, open or
   with a password; each room opens in its own window and closing it leaves.
-  `/topic text` sets the room's topic.
+  Whoever makes a room runs it: **Manage** mutes people there, puts them out
+  for ten minutes, sets slow mode or a new password, and hands the room
+  over; `/topic text` sets the topic.
+* **Whiteboard**: Draw in a room opens a sheet everyone there can draw on.
+* **Games**: More in a private message window offers chess, checkers or
+  Battleship; the other person types `/accept`. Both programs check every
+  move, and Battleship proves at the end that nobody moved a ship.
 * **Voice**: tick **Talk** in a room to speak; a small mark shows who is
-  talking. Nothing is sent while you are quiet. Sound uses ALSA's default
+  talking. Nothing is sent while you are quiet. Steady noise is taken out
+  and the echo of your speakers cancelled (both in Preferences). Sound uses ALSA's default
   device (which PipeWire and PulseAudio provide); set `KODIAK_AUDIO_IN` and
   `KODIAK_AUDIO_OUT` to choose others.
 * **Music**: press **Music...** in a room, add files from your computer or
@@ -224,8 +294,10 @@ never saved.
     kodiak-cli my.server.example
     kodiak-cli -l yourname my.server.example
 
-The same server from an SSH session: chat, rooms, private messages, files,
-news, polls and left messages. `/help` lists the commands. It has no sound
+The same server from an SSH session: chat, rooms, private messages
+(encrypted, with the same key as the window client), files, news, polls and
+left messages. `/help` lists the commands; `/addkey` once, then `kodiak-cli
+-k`, logs in without the password. It has no sound
 and no pictures; it says what is being played in a room, and shows emoji as
 their `:name:`.
 
@@ -242,7 +314,8 @@ chat (or run, if it is a `/command`):
     poll   open   Ana   Lunch?   Pizza=2   Curry=1
 
 The kinds are `connected`, `chat` and `emote` (then `main` or `room`, who,
-text), `pm`, `mail`, `join`, `leave`, `nick`, `roomjoin`, `roomleave`,
+text), `edit`, `delete`, `muted`, `putout`, `pm` (who, text, and
+`encrypted`, `plain` or `key-changed`), `mail`, `join`, `leave`, `nick`, `roomjoin`, `roomleave`,
 `topic`, `music`, `picture`, `poll`, `news`, `announce`, `kicked` and
 `lost`. The bot's own lines are not echoed back to it. The password comes
 from `$KODIAK_PASSWORD`; set `KODIAK_ACCEPT=1` for a server that wants its
@@ -264,7 +337,10 @@ mosquitto command-line tools.
 `kodiak-dj` logs in, makes (or joins) the room and plays the music files of
 a folder into it, one after another, for as long as it runs. It needs no
 screen and no sound card, only `ffmpeg`. While nobody else is in the room
-it is silent and idle; anyone in the room can say `!skip`. Give it an
+it is silent and idle. Anyone in the room can say `!skip`, `!songs` to see
+what there is (`!songs beach` to look for something) and `!request some
+words of its name` to have a song played next, up to three waiting each.
+Give it an
 account that may create rooms (guests usually may not).
 `extras/kodiak-dj.service` runs it under systemd.
 
@@ -289,9 +365,23 @@ See `extras/window-maker-menu.txt` for root menu entries and docking tips.
 
 ## Security
 
-* Everything, voice included, runs over TLS 1.3. Servers are self-signed;
+* Everything runs over TLS 1.3, except voice when it goes over UDP: that is
+  sealed with ChaCha20-Poly1305 under a fresh key for each connection, given
+  out over TLS. Servers are self-signed;
   the clients remember each server's fingerprint and warn loudly if it ever
   changes.
+* Private messages between two programs that support it are sealed end to
+  end (X25519 and ChaCha20-Poly1305): the server passes on what it cannot
+  read. It still sees who writes to whom, when and how much. Pictures and
+  calls in private messages, and messages left for someone who is away, are
+  **not** end-to-end encrypted, and neither is anything in rooms. Someone
+  who recorded sealed messages and later steals the receiver's key file could
+  read them.
+* Key login signs a value that belongs to that one TLS connection, so a
+  server cannot use your login to get into another server.
+* The browser client loads nothing from anywhere else, puts text from other
+  people on the page only as text, and refuses connections started by other
+  sites' pages. Files are always handed over as downloads.
 * File paths from clients are confined to the shared folder: no `..`, no
   hidden names, no symlink escapes. The clients apply the same suspicion to
   names sent by a server.
@@ -327,12 +417,14 @@ people you know, not as a hardened public service.
 
     make test
 
-starts a scratch server and tracker on spare ports, runs about 150
+starts a scratch server and tracker on spare ports, runs over 220
 end-to-end checks against them (logins, permissions, rooms, voice and music
 relay, emoji and sounds, away and user info, typing, polls, pictures, the
 welcome text, live settings, speed limits, file expiry,
 transfers with resume, path escapes, folder rules, bans, registration, left
-messages, the tracker), then throws thousands of random and malformed
+messages, the tracker, editing and deleting, mutes, room owners, the
+whiteboard, keys and sealed messages, UDP voice, the rules of the games, the
+browser client's page, backup and restore), then throws thousands of random and malformed
 requests at the server and checks that it is still answering.
 
 ## Not there yet
@@ -352,12 +444,16 @@ requests at the server and checks that it is still answering.
   names instead.
 * Voice was tested with synthetic audio through ALSA test devices, not yet
   with real microphones and speakers on a busy server.
-* Voice travels over the same connection as everything else, which is
-  simple and private but adds delay on a poor link.
+* Voice over UDP needs the server's UDP port open in its firewall; when it
+  is not, voice goes over the normal connection, with more delay.
+* Noise suppression and echo cancellation were measured on computed signals,
+  not in a real room.
+* The browser client was tested in Chrome, at desktop and phone sizes; not
+  yet in Safari, Firefox or on a real phone.
+* A whiteboard lasts as long as its room and is not saved.
 * Profile pictures are small and are not kept by the server between
   sessions; your client sends yours each time you log in.
-* Permission changes reach a logged-in user the next time they connect.
 * A tracker lists whatever servers announce themselves; it does not check
   that they are reachable.
-* The client's source is one large file with two included parts; it wants
+* The client's source is one large file with four included parts; it wants
   splitting up properly.

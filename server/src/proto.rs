@@ -66,6 +66,20 @@ pub const T_CONFIG_GET: u16 = 0x98;
 pub const T_CONFIG_SET: u16 = 0x99;
 pub const T_SET_STATUS: u16 = 0x9a;
 pub const T_USER_INFO: u16 = 0x9b;
+pub const T_CHAT_EDIT: u16 = 0xa0;
+pub const T_CHAT_DELETE: u16 = 0xa1;
+pub const T_MUTE: u16 = 0xa2;
+pub const T_ROOM_SET: u16 = 0xa3;
+pub const T_ROOM_KICK: u16 = 0xa4;
+pub const T_ROOM_OWNER: u16 = 0xa5;
+pub const T_DRAW: u16 = 0xa6;
+pub const T_DRAW_GET: u16 = 0xa7;
+pub const T_DRAW_CLEAR: u16 = 0xa8;
+pub const T_GAME: u16 = 0xa9;
+pub const T_KEY_LIST: u16 = 0xaa;
+pub const T_KEY_ADD: u16 = 0xab;
+pub const T_KEY_DEL: u16 = 0xac;
+pub const T_UDP_OPEN: u16 = 0xad;
 pub const T_OK: u16 = 0x8000;
 pub const T_ERROR: u16 = 0xffff;
 
@@ -92,6 +106,15 @@ pub const E_MUSIC_INFO: u16 = 0x113;
 pub const E_TYPING: u16 = 0x114;
 pub const E_POLL: u16 = 0x115;
 pub const E_PICTURE: u16 = 0x116;
+pub const E_CHAT_EDIT: u16 = 0x117;
+pub const E_CHAT_DELETE: u16 = 0x118;
+pub const E_PERMS: u16 = 0x119;
+pub const E_ROOM_INFO: u16 = 0x11a;
+pub const E_DRAW: u16 = 0x11b;
+pub const E_DRAW_CLEAR: u16 = 0x11c;
+pub const E_GAME: u16 = 0x11d;
+pub const E_ROOM_KICKED: u16 = 0x11e;
+pub const E_MUTED: u16 = 0x11f;
 
 // Fields.
 pub const F_TEXT: u16 = 1;
@@ -139,6 +162,22 @@ pub const F_FLAGS: u16 = 42;
 pub const F_OPTION: u16 = 43;
 pub const F_SETTING: u16 = 44;
 pub const F_STATUS: u16 = 45;
+pub const F_MSG_ID: u16 = 46;
+pub const F_REPLY_TO: u16 = 47;
+pub const F_QUOTE: u16 = 48;
+pub const F_PUBKEY: u16 = 49;
+pub const F_SIGN_KEY: u16 = 50;
+pub const F_SIGNATURE: u16 = 51;
+pub const F_SEALED: u16 = 52;
+pub const F_STROKE: u16 = 53;
+pub const F_KEY: u16 = 54;
+
+/// FLAGS after a LINE in chat history: written by the person asking; edited since.
+pub const LF_MINE: u32 = 1;
+pub const LF_EDITED: u32 = 2;
+/// A whiteboard is 640 by 400; a stroke is u8 colour, u8 width, then u16 x, u16 y pairs.
+pub const BOARD_W: u16 = 640;
+pub const BOARD_H: u16 = 400;
 
 /// FLAGS on a user: away from the keyboard.
 pub const UF_AWAY: u32 = 1;

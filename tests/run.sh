@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."
 KODIAKD=server/target/release/kodiakd
 [ -x "$KODIAKD" ] || { echo "build the server first: make server"; exit 1; }
 cc -O2 -Wall tests/ktest.c client/knet.c -o tests/ktest -lssl -lcrypto -lpthread
+cc -O2 -Wall tests/ktest7.c client/knet.c client/crypt.c client/uvoice.c -o tests/ktest7 -lssl -lcrypto -lpthread
+cc -O2 -Wall tests/kgames.c client/games.c -o tests/kgames
 cc -O2 -Wall tests/kfuzz.c client/knet.c -o tests/kfuzz -lssl -lcrypto -lpthread
 
 SCRATCH=$(mktemp -d /tmp/kodiak-test.XXXXXX)
@@ -32,6 +34,7 @@ KODIAK_PASSWORD="$PW" "$KODIAKD" --data "$SCRATCH/srv" user add admin --admin >/
     echo 'trackers = ["127.0.0.1:10791"]'
     echo 'registration = "open"'
     echo 'upload_quota_mb = 1'
+    echo 'web_port = 10792'
     echo
     echo '[[folders]]'
     echo 'path = "Drop"'
@@ -60,8 +63,24 @@ sleep 2
 STATUS=0
 KTEST_FULL=1 KTEST_PASSWORD="$PW" ./tests/ktest 127.0.0.1 10790 10791 >"$SCRATCH/ktest.out" || STATUS=1
 grep -E "^FAIL|PASSED|FAILED" "$SCRATCH/ktest.out" || true
-echo "      ($(grep -c '^ok' "$SCRATCH/ktest.out") checks passed)"
+KTEST_PASSWORD="$PW" ./tests/ktest7 127.0.0.1 10790 >"$SCRATCH/ktest7.out" || STATUS=1
+grep -E "^FAIL|PASSED|FAILED|partner" "$SCRATCH/ktest7.out" || true
+./tests/kgames >"$SCRATCH/kgames.out" || STATUS=1
+grep -E "^FAIL|PASSED|FAILED" "$SCRATCH/kgames.out" || true
+echo "      ($(cat "$SCRATCH/ktest.out" "$SCRATCH/ktest7.out" "$SCRATCH/kgames.out" | grep -c '^ok') checks passed)"
 KTEST_PASSWORD="$PW" ./tests/kfuzz 127.0.0.1 10790 "${FUZZ_ROUNDS:-15000}" || STATUS=1
+
+# the browser client's page, and who may open its connection
+check() { if [ "$1" = 0 ]; then echo "ok    $2"; else echo "FAIL  $2"; STATUS=1; fi; }
+if command -v curl >/dev/null; then
+    web() { curl -sk --noproxy 127.0.0.1 --max-time 10 "$@"; }
+    W=https://127.0.0.1:10792
+    web "$W/app.js" | cmp -s - server/web/app.js; check $? "the browser client is served"
+    web -D - -o /dev/null "$W/" | grep -qi "content-security-policy: default-src 'none'"; check $? "and may load nothing from elsewhere"
+    [ "$(web -o /dev/null -w '%{http_code}' -H 'Origin: https://elsewhere.example' -H 'Sec-WebSocket-Key: eA==' "$W/ws")" = 403 ]; check $? "another site's page cannot use a visitor's browser to connect"
+    [ "$(web -o /dev/null -w '%{http_code}' "$W/get/00112233445566778899aabbccddeeff")" = 410 ]; check $? "a made-up download ticket opens nothing"
+    [ "$(web -o /dev/null -w '%{http_code}' --path-as-is "$W/../config.toml")" = 404 ]; check $? "nor does any other address"
+fi
 if grep -qi panic "$SCRATCH/srv.log"; then
     echo "FAIL  the server panicked:"
     grep -i -A5 panic "$SCRATCH/srv.log"
@@ -73,4 +92,14 @@ else
     echo "FAIL  server died"
     STATUS=1
 fi
+
+# backup and restore: everything comes back, and a damaged file changes nothing
+kill "$SRV"; wait "$SRV" 2>/dev/null || true; SRV=""
+"$KODIAKD" --data "$SCRATCH/srv" backup "$SCRATCH/b.tar.gz" --with-files >/dev/null && [ "$(stat -c %a "$SCRATCH/b.tar.gz")" = 600 ]
+check $? "backup, readable only by its owner"
+"$KODIAKD" --data "$SCRATCH/two" restore "$SCRATCH/b.tar.gz" >/dev/null && diff -r "$SCRATCH/srv" "$SCRATCH/two" >/dev/null
+check $? "restored into an empty place it is the same server"
+head -c 3000 "$SCRATCH/b.tar.gz" > "$SCRATCH/bad.tar.gz"
+if "$KODIAKD" --data "$SCRATCH/two" restore "$SCRATCH/bad.tar.gz" >/dev/null 2>&1; then false; else diff -r "$SCRATCH/srv" "$SCRATCH/two" >/dev/null; fi
+check $? "a damaged backup is refused and changes nothing"
 exit $STATUS

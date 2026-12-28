@@ -5,12 +5,15 @@
  * server, unread messages, running transfers and their progress.
  * Double-click it to bring Kodiak forward, or to start it.
  *
- * Plain Xlib, no other libraries. It reads the small status file the
- * client keeps up to date ($XDG_RUNTIME_DIR/kodiak.status).
+ * Plain Xlib, no other libraries. It reads the small status files that
+ * running clients keep up to date.
  */
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <signal.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +53,7 @@ static GC gc;
 static unsigned long c_bg, c_face, c_hi, c_lo, c_dim, c_text, c_green, c_amber, c_red, c_blue, c_off;
 
 static struct { int pid, connected, users, unread, transfers, progress, running; } st, shown;
+static int most;
 
 static unsigned long color(const char *name)
 {
@@ -126,36 +130,71 @@ static void draw(void)
     XFlush(dpy);
 }
 
-static void status_path(char *out, size_t len)
+/* Every running Kodiak (there is one per server) keeps a small file:
+ * $XDG_RUNTIME_DIR/kodiak.PID.status, or /tmp/kodiak-UID.PID.status. The
+ * tile shows them all together. */
+static void read_one(const char *path)
 {
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    if (rt && *rt)
-        snprintf(out, len, "%s/kodiak.status", rt);
-    else
-        snprintf(out, len, "/tmp/kodiak-%d.status", (int)getuid());
+    char line[128];
+    int pid = 0, v, connected = 0, users = 0, unread = 0, transfers = 0, progress = 0;
+    struct stat sb;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    if (fstat(fd, &sb) || !S_ISREG(sb.st_mode) || sb.st_uid != getuid()) {      /* only our own are believed */
+        close(fd);
+        return;
+    }
+    FILE *f = fdopen(fd, "r");
+    while (f && fgets(line, sizeof line, f)) {
+        if (sscanf(line, "pid=%d", &v) == 1) pid = v;
+        else if (sscanf(line, "connected=%d", &v) == 1) connected = v;
+        else if (sscanf(line, "users=%d", &v) == 1) users = v;
+        else if (sscanf(line, "unread=%d", &v) == 1) unread = v;
+        else if (sscanf(line, "transfers=%d", &v) == 1) transfers = v;
+        else if (sscanf(line, "progress=%d", &v) == 1) progress = v < 0 ? 0 : v > 100 ? 100 : v;
+    }
+    if (f)
+        fclose(f);
+    if (pid < 2 || kill(pid, 0)) {
+        unlink(path);                           /* left behind by one that did not end properly */
+        return;
+    }
+    if (!st.running || unread > most) {         /* a double click brings up the one with the most news */
+        st.pid = pid;
+        most = unread;
+    }
+    st.running = 1;
+    st.connected |= connected;
+    st.users += users;
+    st.unread += unread;
+    if (transfers) {
+        st.progress = (st.progress * st.transfers + progress * transfers) / (st.transfers + transfers);
+        st.transfers += transfers;
+    }
 }
 
 static void read_status(void)
 {
-    char path[300], line[128];
+    const char *rt = getenv("XDG_RUNTIME_DIR"), *dir = rt && *rt ? rt : "/tmp";
+    char start[40], path[600];
+    struct dirent *e;
+    if (rt && *rt)
+        snprintf(start, sizeof start, "kodiak.");
+    else
+        snprintf(start, sizeof start, "kodiak-%d.", (int)getuid());
     memset(&st, 0, sizeof st);
-    status_path(path, sizeof path);
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return;
-    while (fgets(line, sizeof line, f)) {
-        int v;
-        if (sscanf(line, "pid=%d", &v) == 1) st.pid = v;
-        else if (sscanf(line, "connected=%d", &v) == 1) st.connected = v;
-        else if (sscanf(line, "users=%d", &v) == 1) st.users = v;
-        else if (sscanf(line, "unread=%d", &v) == 1) st.unread = v;
-        else if (sscanf(line, "transfers=%d", &v) == 1) st.transfers = v;
-        else if (sscanf(line, "progress=%d", &v) == 1) st.progress = v < 0 ? 0 : v > 100 ? 100 : v;
+    most = -1;
+    DIR *d = opendir(dir);
+    while (d && (e = readdir(d))) {
+        size_t n = strlen(e->d_name);
+        if (n > 7 && !strncmp(e->d_name, start, strlen(start)) && !strcmp(e->d_name + n - 7, ".status")) {
+            snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+            read_one(path);
+        }
     }
-    fclose(f);
-    st.running = st.pid > 1 && kill(st.pid, 0) == 0;
-    if (!st.running)
-        st.connected = st.unread = st.transfers = 0;
+    if (d)
+        closedir(d);
 }
 
 /* Only one tile per session: a second copy leaves quietly. */
