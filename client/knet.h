@@ -11,6 +11,12 @@
 #define KIND_EMOJI 1                 /* 32x32 RGBA, like a profile picture */
 #define KIND_SOUND 2                 /* 16 kHz mono signed 16-bit samples, four seconds at most */
 #define SOUND_MAX_BYTES (16000 * 2 * 4)
+#define UF_AWAY 1                    /* FLAGS on a user: away from the keyboard */
+#define FL_PRIVATE 1                 /* FLAGS on voice, typing, picture: sent privately, not through a room */
+#define FL_CLOSED 1                  /* FLAGS on a poll: voting has ended */
+#define FL_WELCOME 1                 /* FLAGS in the login reply: there is a welcome text... */
+#define FL_MUST_AGREE 2              /* ...and it must be accepted first */
+#define PICTURE_MAX_SIDE 240         /* a picture in chat: u16 width, u16 height, RGB pixels */
 #define FLAG_TOP 0x80000000u         /* room: needs a password; account: awaits approval */
 #define ICON_CUSTOM 0xffff          /* the user has a picture; fetch it with T_AVATAR_GET */
 #define AVATAR_SIZE 32
@@ -23,6 +29,9 @@ enum {
     T_ROOM_LIST = 0x12, T_ROOM_CREATE = 0x13, T_ROOM_JOIN = 0x14, T_ROOM_LEAVE = 0x15,
     T_VOICE = 0x16, T_CHAT_HISTORY = 0x17, T_MAIL_SEND = 0x18, T_MEMBER_LIST = 0x19, T_ROOM_TOPIC = 0x1a,
     T_MUSIC = 0x1b, T_MUSIC_INFO = 0x1c, T_ASSET_LIST = 0x80, T_ASSET_GET = 0x81, T_ASSET_SET = 0x82,
+    T_TYPING = 0x90, T_POLL_CREATE = 0x91, T_POLL_VOTE = 0x92, T_POLL_CLOSE = 0x93, T_POLL_GET = 0x94,
+    T_PICTURE = 0x95, T_BANNER_GET = 0x96, T_AGREE = 0x97, T_CONFIG_GET = 0x98, T_CONFIG_SET = 0x99,
+    T_SET_STATUS = 0x9a, T_USER_INFO = 0x9b,
     T_FILE_LIST = 0x20, T_FILE_DOWNLOAD = 0x21, T_FILE_UPLOAD = 0x22,
     T_FILE_MKDIR = 0x23, T_FILE_DELETE = 0x24, T_FILE_SEARCH = 0x25, T_FILE_COMMENT = 0x26, T_FILE_INFO = 0x27,
     T_NEWS_LIST = 0x30, T_NEWS_GET = 0x31, T_NEWS_POST = 0x32, T_NEWS_DELETE = 0x33,
@@ -36,7 +45,8 @@ enum {
     E_KICKED = 0x108, E_NEWS_DELETED = 0x109,
     E_ROOM_JOIN = 0x10a, E_ROOM_LEAVE = 0x10b, E_ROOM_CHANGE = 0x10c, E_ROOM_CLOSED = 0x10d,
     E_VOICE = 0x10e, E_MAIL = 0x10f, E_ROOM_TOPIC = 0x110,
-    E_ASSET_CHANGE = 0x111, E_MUSIC = 0x112, E_MUSIC_INFO = 0x113
+    E_ASSET_CHANGE = 0x111, E_MUSIC = 0x112, E_MUSIC_INFO = 0x113,
+    E_TYPING = 0x114, E_POLL = 0x115, E_PICTURE = 0x116
 };
 
 enum {
@@ -45,7 +55,8 @@ enum {
     F_NEWS_ID, F_PARENT_ID, F_SUBJECT, F_BODY, F_POST, F_EMOTE, F_ERR_CODE,
     F_VERSION, F_TIME, F_AUTHOR,
     F_ROOM_ID, F_ROOM, F_NAME, F_PORT, F_COUNT, F_HOST, F_SERVER, F_ACCOUNT, F_AVATAR,
-    F_NEW_PASSWORD, F_AUDIO, F_LINE, F_BAN, F_KIND, F_DATA, F_ASSET
+    F_NEW_PASSWORD, F_AUDIO, F_LINE, F_BAN, F_KIND, F_DATA, F_ASSET,
+    F_FLAGS, F_OPTION, F_SETTING, F_STATUS
 };
 
 enum {

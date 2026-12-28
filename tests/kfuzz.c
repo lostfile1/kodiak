@@ -29,7 +29,7 @@ int main(int argc, char **argv)
     int port = argc > 2 ? atoi(argv[2]) : K_DEFAULT_PORT, rounds = argc > 3 ? atoi(argv[3]) : 20000;
     const char *pw = getenv("KTEST_PASSWORD") ? getenv("KTEST_PASSWORD") : "";
     static const uint16_t types[] = { 1, 2, 3, 4, 5, 6, 7, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x17, 0x18, 0x19, 0x1a,
-                                      0x1c, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x42, 0x43, 0x44, 0x45, 0x80, 0x81, 0x82,
+                                      0x1c, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x42, 0x43, 0x44, 0x45, 0x80, 0x81, 0x82, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b,
                                       0x30, 0x31, 0x32, 0x33, 0x41, 0x50, 0x60, 0x61, 0x70, 0x71, 0x72, 0x7f, 0x8001, 0xffff, 0 };
     static const char *strings[] = { "", "..", "../../etc/passwd", "/", "a/b/c", ".x", "admin", "guest", "\xff\xfe", "x\ny",
                                      "Test Folder", "%s%s%n", "a\\b", "\xe2\x9c\x93" };
@@ -41,7 +41,7 @@ int main(int argc, char **argv)
 
     for (int i = 0; i < rounds; i++) {
         uint16_t type = rnd() % 8 ? types[rnd() % (sizeof types / sizeof *types)] : (uint16_t)rnd();
-        if (type == T_KICK || type == T_VOICE || type == T_MUSIC) continue;     /* sound frames are never answered */
+        if (type == T_KICK || type == T_VOICE || type == T_MUSIC || type == T_TYPING) continue;     /* sound frames are never answered */
         msg_begin(&b, type, 1 + rnd() % 1000);
         int nf = rnd() % 5;
         for (int f = 0; f < nf; f++) {

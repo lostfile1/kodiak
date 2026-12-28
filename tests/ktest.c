@@ -1,5 +1,7 @@
 /* End-to-end protocol test: drives a running kodiakd through every feature. */
+#define _GNU_SOURCE
 #include "../client/knet.h"
+#include <time.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -406,6 +408,109 @@ int main(int argc, char **argv)
         msg_begin(&b, T_FILE_DELETE, 127); msg_str(&b, F_PATH, "Drop/gift.bin"); call(a, &b, 127, &st, &m);
         msg_begin(&b, T_ACCT_DELETE, 128); msg_str(&b, F_LOGIN, "ktest-self"); call(a, &b, 128, &st, &m);
         conn_close(me); unlink(small);
+    }
+
+    /* ---- 0.6: status, typing, private voice, pictures, polls, settings, welcome text, limits */
+    {
+        uint32_t aid = 0; size_t l; const uint8_t *d;
+        msg_begin(&b, T_USER_LIST, 200); call(g, &b, 200, &st2, &m2);
+        { size_t pos = 0; uint16_t id; while (msg_next(&m2, &pos, &id, &d, &l)) if (id == F_USER && l > 10 && !strncmp((const char *)d + 10, "Alice", 5)) aid = (uint32_t)d[0] << 24 | d[1] << 16 | d[2] << 8 | d[3]; }
+
+        msg_begin(&b, T_SET_STATUS, 201); msg_u32(&b, F_FLAGS, UF_AWAY); msg_str(&b, F_TEXT, "likes tea");
+        CHECK(!call(g, &b, 201, &st2, &m2) && m2.type == (T_SET_STATUS | T_OK), "set away and an about line");
+        CHECK(!wait_event(a, E_USER_CHANGE, &st, &m) && msg_get_u32(&m, F_FLAGS, &v) && v == UF_AWAY, "others are told someone is away");
+        msg_begin(&b, T_USER_LIST, 202); call(a, &b, 202, &st, &m);
+        int away = 0; { size_t pos = 0; uint16_t id; while (msg_next(&m, &pos, &id, &d, &l)) if (id == F_STATUS && l == 8 && ((uint32_t)d[0] << 24 | d[1] << 16 | d[2] << 8 | d[3]) == gid) away = d[7]; }
+        CHECK(away == 1, "the user list carries who is away");
+        msg_begin(&b, T_USER_INFO, 203); msg_u32(&b, F_USER_ID, gid);
+        CHECK(!call(a, &b, 203, &st, &m) && m.type == (T_USER_INFO | T_OK), "look someone up");
+        t = msg_dup_str(&m, F_TEXT); CHECK(!strcmp(t, "likes tea") && msg_get(&m, F_HOST, NULL), "their about line, and their address for an administrator"); free(t);
+        msg_begin(&b, T_USER_INFO, 204); msg_u32(&b, F_USER_ID, aid);
+        CHECK(!call(g, &b, 204, &st2, &m2) && m2.type != T_ERROR && !msg_get(&m2, F_HOST, NULL) && !msg_get(&m2, F_LOGIN, NULL), "a guest is not shown addresses or account names");
+        msg_begin(&b, T_SET_STATUS, 205); msg_u32(&b, F_FLAGS, 0); call(g, &b, 205, &st2, &m2);
+
+        msg_begin(&b, T_TYPING, 0); msg_u32(&b, F_ROOM_ID, 0); msg_end(&b); conn_send(a, &b);
+        CHECK(!wait_event(g, E_TYPING, &st2, &m2) && msg_get_u32(&m2, F_USER_ID, &v) && v == aid, "typing is passed on to the main chat");
+        sleep(1);
+        msg_begin(&b, T_TYPING, 0); msg_u32(&b, F_USER_ID, gid); msg_end(&b); conn_send(a, &b);
+        CHECK(!wait_event(g, E_TYPING, &st2, &m2) && msg_get_u32(&m2, F_FLAGS, &v) && v == FL_PRIVATE, "and privately to one person");
+
+        msg_begin(&b, T_VOICE, 0); msg_u32(&b, F_USER_ID, gid); msg_put(&b, F_AUDIO, (const uint8_t *)"\x01\x02\x03", 3); msg_end(&b); conn_send(a, &b);
+        CHECK(!wait_event(g, E_VOICE, &st2, &m2) && msg_get_u32(&m2, F_FLAGS, &v) && v == FL_PRIVATE && msg_get(&m2, F_AUDIO, &l) && l == 3, "voice goes privately to one person");
+
+        uint8_t pic[4 + 2 * 2 * 3] = { 0, 2, 0, 2, 255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9 };
+        msg_begin(&b, T_PICTURE, 210); msg_u32(&b, F_ROOM_ID, 0); msg_put(&b, F_DATA, pic, sizeof pic);
+        CHECK(!call(a, &b, 210, &st, &m) && m.type == (T_PICTURE | T_OK), "a picture in chat");
+        CHECK(!wait_event(g, E_PICTURE, &st2, &m2) && (d = msg_get(&m2, F_DATA, &l)) && l == sizeof pic && !memcmp(d, pic, l), "arrives as it was sent");
+        msg_begin(&b, T_PICTURE, 211); msg_u32(&b, F_ROOM_ID, 0); msg_put(&b, F_DATA, pic, sizeof pic);
+        CHECK(!call(a, &b, 211, &st, &m) && m.type == T_ERROR, "pictures are rate limited");
+        pic[1] = 3;
+        msg_begin(&b, T_PICTURE, 212); msg_u32(&b, F_ROOM_ID, 0); msg_put(&b, F_DATA, pic, sizeof pic);
+        CHECK(!call(g, &b, 212, &st2, &m2) && m2.type == T_ERROR, "a picture whose size does not match is refused");
+
+        msg_begin(&b, T_POLL_CREATE, 220); msg_u32(&b, F_ROOM_ID, 0); msg_str(&b, F_TEXT, "Tea or coffee?"); msg_str(&b, F_NAME, "Tea"); msg_str(&b, F_NAME, "Coffee");
+        CHECK(!call(a, &b, 220, &st, &m) && m.type == (T_POLL_CREATE | T_OK), "start a poll");
+        CHECK(!wait_event(g, E_POLL, &st2, &m2), "everyone is shown the poll");
+        msg_begin(&b, T_POLL_CREATE, 221); msg_u32(&b, F_ROOM_ID, 0); msg_str(&b, F_TEXT, "Mine?"); msg_str(&b, F_NAME, "a"); msg_str(&b, F_NAME, "b");
+        CHECK(!call(g, &b, 221, &st2, &m2) && m2.type == T_ERROR, "a second poll cannot push the first aside");
+        msg_begin(&b, T_POLL_VOTE, 222); msg_u32(&b, F_ROOM_ID, 0); msg_u32(&b, F_COUNT, 1);
+        CHECK(!call(g, &b, 222, &st2, &m2) && m2.type == (T_POLL_VOTE | T_OK), "vote");
+        msg_begin(&b, T_POLL_VOTE, 223); msg_u32(&b, F_ROOM_ID, 0); msg_u32(&b, F_COUNT, 0); call(g, &b, 223, &st2, &m2);
+        msg_begin(&b, T_POLL_GET, 224); msg_u32(&b, F_ROOM_ID, 0); call(g, &b, 224, &st2, &m2);
+        int counts[2] = { -1, -1 }, k = 0; { size_t pos = 0; uint16_t id; while (msg_next(&m2, &pos, &id, &d, &l)) if (id == F_OPTION && l >= 4 && k < 2) counts[k++] = d[3]; }
+        CHECK(counts[0] == 1 && counts[1] == 0 && msg_get_u32(&m2, F_COUNT, &v) && v == 0, "changing your vote moves it, it does not add one");
+        msg_begin(&b, T_POLL_CLOSE, 225); msg_u32(&b, F_ROOM_ID, 0);
+        CHECK(!call(g, &b, 225, &st2, &m2) && m2.type == T_ERROR, "only its author or a moderator closes a poll");
+        msg_begin(&b, T_POLL_CLOSE, 226); msg_u32(&b, F_ROOM_ID, 0);
+        CHECK(!call(a, &b, 226, &st, &m) && m.type != T_ERROR, "close the poll");
+        msg_begin(&b, T_POLL_VOTE, 227); msg_u32(&b, F_ROOM_ID, 0); msg_u32(&b, F_COUNT, 1);
+        CHECK(!call(g, &b, 227, &st2, &m2) && m2.type == T_ERROR, "no votes after it closed");
+
+        msg_begin(&b, T_CONFIG_GET, 230);
+        CHECK(!call(g, &b, 230, &st2, &m2) && m2.type == T_ERROR, "a guest cannot read the server's settings");
+        msg_begin(&b, T_CONFIG_GET, 231);
+        CHECK(!call(a, &b, 231, &st, &m) && msg_get(&m, F_SETTING, NULL), "an administrator can");
+        msg_begin(&b, T_CONFIG_SET, 232); msg_str(&b, F_NAME, "download_kbps"); msg_str(&b, F_TEXT, "fast");
+        CHECK(!call(a, &b, 232, &st, &m) && m.type == T_ERROR, "a setting that makes no sense is refused");
+        msg_begin(&b, T_CONFIG_SET, 233); msg_str(&b, F_NAME, "port"); msg_str(&b, F_TEXT, "1");
+        CHECK(!call(a, &b, 233, &st, &m) && m.type == T_ERROR, "so is one that is not on the list");
+        msg_begin(&b, T_CONFIG_SET, 234); msg_str(&b, F_NAME, "welcome"); msg_str(&b, F_TEXT, "Be kind.\nNo spam.");
+        CHECK(!call(a, &b, 234, &st, &m) && m.type == (T_CONFIG_SET | T_OK), "set a welcome text");
+        msg_begin(&b, T_CONFIG_SET, 235); msg_str(&b, F_NAME, "require_agreement"); msg_str(&b, F_TEXT, "yes"); call(a, &b, 235, &st, &m);
+        { Buf s4 = {0}; Msg m4; Conn *nw = login(host, port, "", "", "Newcomer", &m4, &s4);
+          CHECK(nw && msg_get_u32(&m4, F_FLAGS, &v) && v == (FL_WELCOME | FL_MUST_AGREE), "a newcomer is told there are rules to accept");
+          msg_begin(&b, T_USER_LIST, 240);
+          CHECK(nw && !call(nw, &b, 240, &s4, &m4) && m4.type == T_ERROR, "and can do nothing before accepting");
+          msg_begin(&b, T_BANNER_GET, 241); if (nw) call(nw, &b, 241, &s4, &m4);
+          t = msg_dup_str(&m4, F_TEXT); CHECK(!strcmp(t, "Be kind.\nNo spam."), "except read the welcome text"); free(t);
+          msg_begin(&b, T_AGREE, 242); if (nw) call(nw, &b, 242, &s4, &m4);
+          msg_begin(&b, T_USER_LIST, 243);
+          CHECK(nw && !call(nw, &b, 243, &s4, &m4) && m4.type == (T_USER_LIST | T_OK), "after accepting, everything works");
+          conn_close(nw); }
+        msg_begin(&b, T_CONFIG_SET, 236); msg_str(&b, F_NAME, "require_agreement"); msg_str(&b, F_TEXT, "no"); call(a, &b, 236, &st, &m);
+        msg_begin(&b, T_CONFIG_SET, 237); msg_str(&b, F_NAME, "welcome"); msg_str(&b, F_TEXT, ""); call(a, &b, 237, &st, &m);
+
+        /* a 192 KB file at 64 kB/s should take about three seconds */
+        char big[64]; snprintf(big, sizeof big, "/tmp/ktest-big-%d", (int)getpid());
+        FILE *f = fopen(big, "wb"); for (int i = 0; f && i < 192 * 1024; i++) fputc(i * 7, f); if (f) fclose(f);
+        msg_begin(&b, T_FILE_UPLOAD, 250); msg_str(&b, F_PATH, "slow.bin"); msg_u64(&b, F_SIZE, 192 * 1024);
+        int up_ok = !call(a, &b, 250, &st, &m) && m.type != T_ERROR && !run_xfer(host, port, a, &m, 1, big, 192 * 1024);
+        msg_begin(&b, T_CONFIG_SET, 251); msg_str(&b, F_NAME, "download_kbps"); msg_str(&b, F_TEXT, "64"); call(a, &b, 251, &st, &m);
+        unlink(big);
+        time_t t0 = time(NULL);
+        msg_begin(&b, T_FILE_DOWNLOAD, 252); msg_str(&b, F_PATH, "slow.bin");
+        int down_ok = !call(a, &b, 252, &st, &m) && m.type != T_ERROR && !run_xfer(host, port, a, &m, 0, big, 192 * 1024);
+        long took = (long)(time(NULL) - t0);
+        struct stat sb; CHECK(up_ok && down_ok && !stat(big, &sb) && sb.st_size == 192 * 1024 && took >= 2 && took <= 6, "the download speed limit holds a transfer back");
+        msg_begin(&b, T_CONFIG_SET, 253); msg_str(&b, F_NAME, "download_kbps"); msg_str(&b, F_TEXT, "0"); call(a, &b, 253, &st, &m);
+        msg_begin(&b, T_FILE_DELETE, 254); msg_str(&b, F_PATH, "slow.bin"); call(a, &b, 254, &st, &m);
+        unlink(big);
+
+        if (getenv("KTEST_FULL")) {
+            msg_begin(&b, T_FILE_LIST, 255); msg_str(&b, F_PATH, "Old"); call(a, &b, 255, &st, &m);
+            int fresh = 0, stale = 0; { size_t pos = 0; uint16_t id; while (msg_next(&m, &pos, &id, &d, &l)) if (id == F_ENTRY) { if (memmem(d, l, "fresh.txt", 9)) fresh = 1; if (memmem(d, l, "stale.txt", 9)) stale = 1; } }
+            CHECK(fresh && !stale, "files past their folder's expiry are removed, newer ones kept");
+        }
     }
 
     msg_begin(&b, T_KICK, 50); msg_u32(&b, F_USER_ID, gid);

@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -65,14 +65,26 @@ struct Config {
     registration: String,
     /// Megabytes each account may upload in total (0 = no limit).
     upload_quota_mb: u64,
-    /// Special folders: mode "dropbox" (upload only) or "readonly".
+    /// Special folders: mode "dropbox" (upload only) or "readonly", and
+    /// expire_days to delete files that many days after they arrived.
     folders: Vec<FolderRule>,
+    /// Shown to everyone when they connect (rules, news); empty for none.
+    welcome: String,
+    /// Nobody may do anything until they have agreed to the welcome text.
+    require_agreement: bool,
+    /// Let users put small pictures into chat.
+    allow_chat_pictures: bool,
+    /// Speed limit for each download and upload, in kilobytes a second (0 = none).
+    download_kbps: u64,
+    upload_kbps: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
 struct FolderRule {
     path: String,
     mode: String,
+    expire_days: u32,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -144,6 +156,11 @@ impl Default for Config {
             registration: "closed".into(),
             upload_quota_mb: 0,
             folders: Vec::new(),
+            welcome: String::new(),
+            require_agreement: false,
+            allow_chat_pictures: true,
+            download_kbps: 0,
+            upload_kbps: 0,
         }
     }
 }
@@ -155,6 +172,9 @@ struct Account {
     /// Registered by its owner and not yet approved by an administrator.
     #[serde(default)]
     pending: bool,
+    /// A line about themselves, shown when someone looks them up.
+    #[serde(default)]
+    about: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -180,6 +200,46 @@ struct Session {
     kick: Arc<Notify>,
     /// When this user last set off a sound in chat.
     last_sound: Option<Instant>,
+    away: bool,
+    about: String,
+    /// Has accepted the welcome text (always true when none is required).
+    agreed: bool,
+    since: u64,
+    last_active: Instant,
+    last_typing: Option<Instant>,
+    last_picture: Option<Instant>,
+}
+
+/// One question put to a room (or the main chat), with the votes so far.
+struct Poll {
+    by: u32,
+    by_nick: String,
+    question: String,
+    options: Vec<String>,
+    /// voter (account name, or "#id" for a guest) -> option
+    votes: HashMap<String, usize>,
+    closed: bool,
+}
+
+fn poll_fields(mut m: Msg, room: u32, p: &Poll) -> Msg {
+    m = m.u32(F_ROOM_ID, room).u32(F_USER_ID, p.by).str(F_NICK, &p.by_nick).str(F_TEXT, &p.question).u32(F_FLAGS, if p.closed { FL_CLOSED } else { 0 });
+    for (i, o) in p.options.iter().enumerate() {
+        let n = p.votes.values().filter(|v| **v == i).count() as u32;
+        let mut b = n.to_be_bytes().to_vec();
+        b.extend_from_slice(o.as_bytes());
+        m = m.bytes(F_OPTION, b);
+    }
+    m
+}
+
+fn user_flags(s: &Session) -> u32 {
+    if s.away { UF_AWAY } else { 0 }
+}
+
+/// A JOIN or CHANGE event for a user. FLAGS rides beside the USER blob so
+/// that older clients, which do not know it, still read the blob.
+fn user_event(ty: u16, id: u32, s: &Session) -> Msg {
+    Msg::new(ty, 0).bytes(F_USER, user_blob(id, s)).u32(F_FLAGS, user_flags(s))
 }
 
 struct Room {
@@ -191,6 +251,7 @@ struct Room {
     /// Who is playing music here and what; one person at a time.
     music: Option<(u32, String)>,
     music_seen: Instant,
+    poll: Option<Poll>,
 }
 
 fn asset_blob(kind: u8, name: &str, time: u64) -> Vec<u8> {
@@ -280,10 +341,13 @@ struct Inner {
     next_room: u32,
     /// Recent failed logins, per address and account name.
     fails: HashMap<(IpAddr, String), (u32, Instant)>,
+    /// The poll in the main chat, if any.
+    poll: Option<Poll>,
 }
 
 struct State {
-    cfg: Config,
+    /// Settings can be changed while running, so readers take a snapshot.
+    cfgs: RwLock<Arc<Config>>,
     dir: PathBuf,
     root: PathBuf,
     inner: Mutex<Inner>,
@@ -325,6 +389,10 @@ fn clean_text(s: &str, max: usize) -> String {
 }
 
 impl State {
+    fn cfg(&self) -> Arc<Config> {
+        self.cfgs.read().unwrap().clone()
+    }
+
     fn save_json<T: Serialize>(&self, file: &str, v: &T) {
         let tmp = self.dir.join(format!("{file}.tmp"));
         let res = serde_json::to_vec_pretty(v)
@@ -371,7 +439,7 @@ impl State {
     fn mode(&self, rel: &str) -> Mode {
         let rel = norm(rel).to_lowercase();
         let mut best = (0usize, Mode::Normal);
-        for r in &self.cfg.folders {
+        for r in &self.cfg().folders {
             let p = norm(&r.path).to_lowercase();
             if p.is_empty() || !(rel == p || rel.starts_with(&format!("{p}/"))) || p.len() < best.0 {
                 continue;
@@ -503,7 +571,7 @@ fn is_banned(g: &Inner, ip: IpAddr, login: &str) -> bool {
 /// Create an account for whoever asks, if the server allows that.
 async fn register(st: &Arc<State>, addr: SocketAddr, m: &Msg) -> Msg {
     let fail = |code: u16, text: &str| error(m.txn, code, text);
-    let open = match st.cfg.registration.as_str() {
+    let open = match st.cfg().registration.as_str() {
         "open" => true,
         "approval" => false,
         _ => return fail(ERR_DENIED, "This server does not let you create your own account. Ask its administrator."),
@@ -539,7 +607,7 @@ async fn register(st: &Arc<State>, addr: SocketAddr, m: &Msg) -> Msg {
     if g.accounts.contains_key(&name) || g.accounts.len() >= 5000 {
         return fail(ERR_EXISTS, "That login name is taken.");
     }
-    g.accounts.insert(name.clone(), Account { hash, perms: P_USER, pending: !open });
+    g.accounts.insert(name.clone(), Account { hash, perms: P_USER, pending: !open, about: String::new() });
     st.save_json("accounts.json", &g.accounts);
     st.log(&mut g, format!("{name} registered from {}{}", addr.ip(), if open { "" } else { " (waiting for approval)" }));
     Msg::new(T_REGISTER | T_OK, m.txn).str(F_TEXT, if open {
@@ -584,7 +652,7 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
     }
 
     let perms = if login.is_empty() || login == "guest" {
-        if st.cfg.allow_guest { Some(P_GUEST) } else { None }
+        if st.cfg().allow_guest { Some(P_GUEST) } else { None }
     } else {
         let acct = st.inner.lock().unwrap().accounts.get(&login).cloned();
         match acct {
@@ -617,7 +685,7 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
     if nick.is_empty() {
         nick = if login.is_empty() { "guest".into() } else { login.clone() };
     }
-    let avatar = first.get(F_AVATAR).filter(|a| st.cfg.allow_pictures && a.len() == AVATAR_BYTES).map(|a| Arc::new(a.to_vec()));
+    let avatar = first.get(F_AVATAR).filter(|a| st.cfg().allow_pictures && a.len() == AVATAR_BYTES).map(|a| Arc::new(a.to_vec()));
     let icon = match (&avatar, first.get_u16(F_ICON).unwrap_or(0)) {
         (Some(_), _) => ICON_CUSTOM,
         (None, ICON_CUSTOM) => 0,
@@ -625,17 +693,22 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
     };
     let (tx, mut rx) = mpsc::channel::<Arc<Vec<u8>>>(512);
     let kick = Arc::new(Notify::new());
+    let cfg = st.cfg();
+    let has_welcome = !cfg.welcome.trim().is_empty();
+    let must_agree = has_welcome && cfg.require_agreement;
 
     let id = {
         let mut g = st.inner.lock().unwrap();
-        if g.users.len() >= st.cfg.max_users {
+        if g.users.len() >= st.cfg().max_users {
             None
         } else {
             g.next_id += 1;
             let id = g.next_id;
             nick = unique_nick(&g, id, &login, nick);
-            let s = Session { login: login.clone(), ip: addr.ip(), nick: nick.clone(), icon, avatar: avatar.clone(), perms, tx: tx.clone(), kick: kick.clone(), last_sound: None };
-            let ev = Msg::new(E_USER_JOIN, 0).bytes(F_USER, user_blob(id, &s));
+            let about = g.accounts.get(&login).map(|a| a.about.clone()).unwrap_or_default();
+            let s = Session { login: login.clone(), ip: addr.ip(), nick: nick.clone(), icon, avatar: avatar.clone(), perms, tx: tx.clone(), kick: kick.clone(), last_sound: None,
+                away: false, about, agreed: !must_agree, since: now(), last_active: Instant::now(), last_typing: None, last_picture: None };
+            let ev = user_event(E_USER_JOIN, id, &s);
             State::broadcast(&g, &ev, None, 0);
             g.users.insert(id, s);
             Some(id)
@@ -652,10 +725,11 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
 
     let hello = Msg::new(T_LOGIN | T_OK, txn)
         .u16(F_VERSION, VERSION)
-        .str(F_SERVER_NAME, &st.cfg.name)
-        .str(F_MOTD, &st.cfg.motd)
+        .str(F_SERVER_NAME, &st.cfg().name)
+        .str(F_MOTD, &st.cfg().motd)
         .u32(F_USER_ID, id)
         .u32(F_PERMS, perms)
+        .u32(F_FLAGS, if has_welcome { FL_WELCOME } else { 0 } | if must_agree { FL_MUST_AGREE } else { 0 })
         .str(F_NICK, &nick);
     let _ = tx.try_send(Arc::new(hello.encode()));
     if !login.is_empty() {
@@ -690,6 +764,24 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
                 _ => break,
             },
         };
+        // Until the welcome text is accepted (when the server asks for
+        // that) a session can read it, accept it, and nothing else.
+        if must_agree && !matches!(frame.ty, T_PING | T_BANNER_GET | T_AGREE) {
+            let agreed = st.inner.lock().unwrap().users.get(&id).map(|s| s.agreed).unwrap_or(false);
+            if !agreed {
+                if !matches!(frame.ty, T_VOICE | T_MUSIC | T_TYPING) {
+                    let e = error(frame.txn, ERR_DENIED, "Read and accept this server's welcome text first.");
+                    if tx.send(Arc::new(e.encode())).await.is_err() {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        if frame.ty == T_TYPING {
+            typing(&st, id, perms, &frame);
+            continue;
+        }
         if frame.ty == T_VOICE || frame.ty == T_MUSIC {
             // Sound is fire-and-forget: no reply, and it is dropped rather
             // than queued when the sender floods or a listener falls behind.
@@ -698,9 +790,9 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
                 voice_count = 0;
             }
             voice_count += 1;
-            let allowed = if frame.ty == T_VOICE { st.cfg.allow_voice } else { st.cfg.allow_music };
+            let allowed = if frame.ty == T_VOICE { st.cfg().allow_voice } else { st.cfg().allow_music };
             if allowed && voice_count <= 140 {
-                relay_audio(&st, id, &frame);
+                relay_audio(&st, id, perms, &frame);
             }
             continue;
         }
@@ -729,12 +821,52 @@ async fn session(mut tls: Tls, addr: SocketAddr, st: Arc<State>, first: Msg) {
     st.log(&mut g, format!("{nick} left"));
 }
 
-fn relay_audio(st: &Arc<State>, id: u32, m: &Msg) {
-    let (Some(room), Some(audio)) = (m.get_u32(F_ROOM_ID), m.get(F_AUDIO)) else { return };
+/// "X is typing": told to the room, the main chat (room 0) or one person,
+/// at most once a second per sender, and never answered.
+fn typing(st: &Arc<State>, id: u32, perms: u32, m: &Msg) {
+    let mut g = st.inner.lock().unwrap();
+    let Some(s) = g.users.get_mut(&id) else { return };
+    if s.last_typing.map(|t| t.elapsed() < Duration::from_secs(1)).unwrap_or(false) {
+        return;
+    }
+    s.last_typing = Some(Instant::now());
+    let ev = Msg::new(E_TYPING, 0).u32(F_USER_ID, id);
+    if let Some(to) = m.get_u32(F_USER_ID) {
+        if perms & P_PM != 0 {
+            State::send_to(&g, &ev.u32(F_FLAGS, FL_PRIVATE), &[to]);
+        }
+    } else if perms & P_CHAT != 0 {
+        match m.get_u32(F_ROOM_ID).unwrap_or(0) {
+            0 => State::broadcast(&g, &ev.u32(F_ROOM_ID, 0), Some(id), 0),
+            room => {
+                if let Some(r) = g.rooms.get(&room).filter(|r| r.members.contains(&id)) {
+                    let others: Vec<u32> = r.members.iter().copied().filter(|u| *u != id).collect();
+                    State::send_to(&g, &ev.u32(F_ROOM_ID, room), &others);
+                }
+            }
+        }
+    }
+}
+
+fn relay_audio(st: &Arc<State>, id: u32, perms: u32, m: &Msg) {
+    let Some(audio) = m.get(F_AUDIO) else { return };
     if audio.is_empty() || audio.len() > 1500 {
         return;
     }
     let music = m.ty == T_MUSIC;
+    let Some(room) = m.get_u32(F_ROOM_ID) else {
+        // a voice call between two people: straight to the other one
+        if let (false, Some(to), true) = (music, m.get_u32(F_USER_ID), perms & P_PM != 0) {
+            let g = st.inner.lock().unwrap();
+            if let Some(s) = g.users.get(&to).filter(|_| to != id) {
+                if s.tx.capacity() > 128 {
+                    let ev = Msg::new(E_VOICE, 0).u32(F_USER_ID, id).u32(F_FLAGS, FL_PRIVATE).bytes(F_AUDIO, audio.to_vec());
+                    let _ = s.tx.try_send(Arc::new(ev.encode()));
+                }
+            }
+        }
+        return;
+    };
     let mut g = st.inner.lock().unwrap();
     let Some(r) = g.rooms.get_mut(&room) else { return };
     if !r.members.contains(&id) {
@@ -783,14 +915,14 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 }
             }
             if let Some(s) = g.users.get(&id) {
-                let ev = Msg::new(E_USER_CHANGE, 0).bytes(F_USER, user_blob(id, s));
+                let ev = user_event(E_USER_CHANGE, id, s);
                 State::broadcast(&g, &ev, None, 0);
             }
             Ok(ok)
         }
 
         T_SET_AVATAR => {
-            if !st.cfg.allow_pictures {
+            if !st.cfg().allow_pictures {
                 return deny("use a profile picture on this server");
             }
             let data = m.get(F_AVATAR).unwrap_or(&[]);
@@ -810,7 +942,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 }
             }
             if let Some(s) = g.users.get(&id) {
-                State::broadcast(&g, &Msg::new(E_USER_CHANGE, 0).bytes(F_USER, user_blob(id, s)), None, 0);
+                State::broadcast(&g, &user_event(E_USER_CHANGE, id, s), None, 0);
             }
             Ok(ok)
         }
@@ -829,8 +961,14 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             let mut ids: Vec<_> = g.users.keys().copied().collect();
             ids.sort();
             let mut r = ok;
+            for i in &ids {
+                r = r.bytes(F_USER, user_blob(*i, &g.users[i]));
+            }
             for i in ids {
-                r = r.bytes(F_USER, user_blob(i, &g.users[&i]));
+                // beside the blobs, for clients that know about it: id, flags
+                let mut b = i.to_be_bytes().to_vec();
+                b.extend_from_slice(&user_flags(&g.users[&i]).to_be_bytes());
+                r = r.bytes(F_STATUS, b);
             }
             Ok(r)
         }
@@ -846,6 +984,9 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             let room = m.get_u32(F_ROOM_ID).unwrap_or(0);
             let emote = m.get(F_EMOTE).map(|b| b == [1]).unwrap_or(false);
             let mut g = st.inner.lock().unwrap();
+            if let Some(s) = g.users.get_mut(&id) {
+                s.last_active = Instant::now();
+            }
             let nick = g.users.get(&id).map(|s| s.nick.clone()).unwrap_or_default();
             let line = Line { time: now(), emote, nick: nick.clone(), text: text.clone() };
             let mut ev = Msg::new(E_CHAT, 0).u32(F_USER_ID, id).str(F_NICK, &nick).str(F_TEXT, &text).u8(F_EMOTE, emote as u8).u64(F_TIME, line.time);
@@ -861,9 +1002,9 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             }
             if room == 0 {
                 State::broadcast(&g, &ev, None, 0);
-                if st.cfg.history_lines > 0 {
+                if st.cfg().history_lines > 0 {
                     g.history.push_back(line);
-                    while g.history.len() > st.cfg.history_lines {
+                    while g.history.len() > st.cfg().history_lines {
                         g.history.pop_front();
                     }
                     g.history_dirty = true;
@@ -916,7 +1057,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
         }
 
         T_MUSIC_INFO => {
-            if !st.cfg.allow_music {
+            if !st.cfg().allow_music {
                 return deny("play music on this server");
             }
             let rid = m.get_u32(F_ROOM_ID).unwrap_or(0);
@@ -1101,7 +1242,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             g.next_room += 1;
             let rid = g.next_room;
             let password = m.get_str(F_PASSWORD).filter(|p| !p.is_empty()).map(|p| p.chars().take(64).collect::<String>());
-            let room = Room { name, members: vec![id], password, topic: String::new(), history: VecDeque::new(), music: None, music_seen: Instant::now() };
+            let room = Room { name, members: vec![id], password, topic: String::new(), history: VecDeque::new(), music: None, music_seen: Instant::now(), poll: None };
             State::broadcast(&g, &Msg::new(E_ROOM_CHANGE, 0).bytes(F_ROOM, room_blob(rid, &room)), None, 0);
             g.rooms.insert(rid, room);
             Ok(ok.u32(F_ROOM_ID, rid))
@@ -1201,7 +1342,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                     if g.accounts.len() >= 5000 {
                         return Err((ERR_FULL, "There are too many accounts.".into()));
                     }
-                    g.accounts.insert(name.clone(), Account { hash: h, perms: perms.unwrap_or(P_USER), pending: false });
+                    g.accounts.insert(name.clone(), Account { hash: h, perms: perms.unwrap_or(P_USER), pending: false, about: String::new() });
                 }
             }
             st.save_json("accounts.json", &g.accounts);
@@ -1236,7 +1377,10 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             if text.trim().is_empty() {
                 return bad("Empty message.");
             }
-            let g = st.inner.lock().unwrap();
+            let mut g = st.inner.lock().unwrap();
+            if let Some(s) = g.users.get_mut(&id) {
+                s.last_active = Instant::now();
+            }
             let nick = g.users.get(&id).map(|s| s.nick.clone()).unwrap_or_default();
             let Some(dest) = g.users.get(&to) else {
                 return Err((ERR_NOT_FOUND, "That user is no longer connected.".into()));
@@ -1415,7 +1559,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 return deny("upload files");
             }
             let size = m.get_u64(F_SIZE).ok_or((ERR_BAD_REQUEST, "Missing size.".to_string()))?;
-            if size > st.cfg.max_upload_bytes {
+            if size > st.cfg().max_upload_bytes {
                 return bad("That file is larger than this server accepts.");
             }
             let rel = m.get_str(F_PATH).unwrap_or("");
@@ -1423,10 +1567,10 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 return Err((ERR_DENIED, "That folder is read-only.".into()));
             }
             let who = if login.is_empty() { "guest" } else { login };
-            if st.cfg.upload_quota_mb > 0 && !can(P_DELETE) {
+            if st.cfg().upload_quota_mb > 0 && !can(P_DELETE) {
                 let used = st.inner.lock().unwrap().usage.get(who).copied().unwrap_or(0);
-                if used.saturating_add(size) > st.cfg.upload_quota_mb.saturating_mul(1024 * 1024) {
-                    return Err((ERR_FULL, format!("That would go over your upload allowance of {} MB.", st.cfg.upload_quota_mb)));
+                if used.saturating_add(size) > st.cfg().upload_quota_mb.saturating_mul(1024 * 1024) {
+                    return Err((ERR_FULL, format!("That would go over your upload allowance of {} MB.", st.cfg().upload_quota_mb)));
                 }
             }
             let final_path = st.resolve(rel, false)?;
@@ -1677,6 +1821,227 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             Ok(ok)
         }
 
+        T_SET_STATUS => {
+            let mut g = st.inner.lock().unwrap();
+            let about = m.get_str(F_TEXT).map(|t| clean_line(t, 200));
+            if let Some(s) = g.users.get_mut(&id) {
+                if let Some(f) = m.get_u32(F_FLAGS) {
+                    s.away = f & UF_AWAY != 0;
+                    if !s.away {
+                        s.last_active = Instant::now();
+                    }
+                }
+                if let Some(a) = &about {
+                    s.about = a.clone();
+                }
+            }
+            if let (Some(a), false) = (about, login.is_empty()) {
+                if let Some(acct) = g.accounts.get_mut(login) {
+                    if acct.about != a {
+                        acct.about = a;
+                        st.save_json("accounts.json", &g.accounts);
+                    }
+                }
+            }
+            if let Some(s) = g.users.get(&id) {
+                State::broadcast(&g, &user_event(E_USER_CHANGE, id, s), None, 0);
+            }
+            Ok(ok)
+        }
+
+        T_USER_INFO => {
+            let who = m.get_u32(F_USER_ID).ok_or((ERR_BAD_REQUEST, "Missing user.".to_string()))?;
+            let g = st.inner.lock().unwrap();
+            let Some(s) = g.users.get(&who) else {
+                return Err((ERR_NOT_FOUND, "That user is no longer connected.".into()));
+            };
+            let mut r = ok
+                .u32(F_USER_ID, who)
+                .str(F_NICK, &s.nick)
+                .str(F_TEXT, &s.about)
+                .u64(F_TIME, s.since)
+                .u32(F_COUNT, s.last_active.elapsed().as_secs().min(u32::MAX as u64) as u32)
+                .u32(F_FLAGS, user_flags(s))
+                .u8(F_KIND, if s.login.is_empty() { 0 } else { 1 }); // 0 guest, 1 has an account
+            if can(P_KICK) || can(P_ACCOUNTS) {
+                r = r.str(F_LOGIN, &s.login).str(F_HOST, &s.ip.to_string());
+            }
+            Ok(r)
+        }
+
+        T_BANNER_GET => {
+            let cfg = st.cfg();
+            let must = cfg.require_agreement && !cfg.welcome.trim().is_empty();
+            Ok(ok.str(F_TEXT, &cfg.welcome).u32(F_FLAGS, if must { FL_MUST_AGREE } else { 0 }))
+        }
+
+        T_AGREE => {
+            let mut g = st.inner.lock().unwrap();
+            if let Some(s) = g.users.get_mut(&id) {
+                s.agreed = true;
+            }
+            Ok(ok)
+        }
+
+        T_PICTURE => {
+            if !st.cfg().allow_chat_pictures {
+                return deny("put pictures in chat on this server");
+            }
+            let data = m.get(F_DATA).unwrap_or(&[]);
+            let fits = data.len() >= 4 && {
+                let (w, h) = (u16::from_be_bytes([data[0], data[1]]) as usize, u16::from_be_bytes([data[2], data[3]]) as usize);
+                (1..=PICTURE_MAX_SIDE).contains(&w) && (1..=PICTURE_MAX_SIDE).contains(&h) && data.len() == 4 + w * h * 3
+            };
+            if !fits {
+                return bad("That is not a picture this server can pass on.");
+            }
+            let mut g = st.inner.lock().unwrap();
+            let Some(s) = g.users.get_mut(&id) else { return bad("Not connected.") };
+            if s.last_picture.map(|t| t.elapsed() < Duration::from_secs(3)).unwrap_or(false) {
+                return Err((ERR_DENIED, "One picture every few seconds, please.".into()));
+            }
+            s.last_picture = Some(Instant::now());
+            s.last_active = Instant::now();
+            let nick = s.nick.clone();
+            let ev = Msg::new(E_PICTURE, 0).u32(F_USER_ID, id).str(F_NICK, &nick).u64(F_TIME, now()).bytes(F_DATA, data.to_vec());
+            // Pictures are big: someone whose queue is filling misses the
+            // picture rather than being dropped from the server.
+            let send = |g: &Inner, ev: Msg, ids: Vec<u32>| {
+                let data = Arc::new(ev.encode());
+                for u in ids {
+                    if let Some(s) = g.users.get(&u) {
+                        if s.tx.capacity() > 64 {
+                            let _ = s.tx.try_send(data.clone());
+                        }
+                    }
+                }
+            };
+            if let Some(to) = m.get_u32(F_USER_ID) {
+                if !can(P_PM) {
+                    return deny("send private messages");
+                }
+                if !g.users.contains_key(&to) {
+                    return Err((ERR_NOT_FOUND, "That user is no longer connected.".into()));
+                }
+                send(&g, ev.u32(F_FLAGS, FL_PRIVATE), vec![to]);
+            } else {
+                if !can(P_CHAT) {
+                    return deny("chat");
+                }
+                match m.get_u32(F_ROOM_ID).unwrap_or(0) {
+                    0 => {
+                        let all: Vec<u32> = g.users.keys().copied().collect();
+                        send(&g, ev.u32(F_ROOM_ID, 0), all);
+                    }
+                    room => match g.rooms.get(&room) {
+                        Some(r) if r.members.contains(&id) => send(&g, ev.u32(F_ROOM_ID, room), r.members.clone()),
+                        _ => return Err((ERR_DENIED, "You are not in that room.".into())),
+                    },
+                }
+            }
+            Ok(ok)
+        }
+
+        T_POLL_CREATE | T_POLL_VOTE | T_POLL_CLOSE | T_POLL_GET => {
+            if !can(P_CHAT) {
+                return deny("chat");
+            }
+            let room = m.get_u32(F_ROOM_ID).unwrap_or(0);
+            let mut g = st.inner.lock().unwrap();
+            let members: Vec<u32> = match room {
+                0 => g.users.keys().copied().collect(),
+                _ => match g.rooms.get(&room) {
+                    Some(r) if r.members.contains(&id) => r.members.clone(),
+                    _ => return Err((ERR_DENIED, "You are not in that room.".into())),
+                },
+            };
+            let nick = g.users.get(&id).map(|s| s.nick.clone()).unwrap_or_default();
+            let voter = if login.is_empty() { format!("#{id}") } else { login.to_string() };
+            let g = &mut *g;
+            let slot = if room == 0 { &mut g.poll } else { &mut g.rooms.get_mut(&room).unwrap().poll };
+            match m.ty {
+                T_POLL_CREATE => {
+                    if let Some(p) = slot.as_ref() {
+                        if !p.closed && p.by != id && !can(P_KICK) {
+                            return Err((ERR_EXISTS, "There is already a poll running here.".into()));
+                        }
+                    }
+                    let question = clean_line(m.get_str(F_TEXT).unwrap_or(""), 200);
+                    let options: Vec<String> = m.fields.iter().filter(|(i, _)| *i == F_NAME)
+                        .filter_map(|(_, v)| std::str::from_utf8(v).ok()).map(|o| clean_line(o, 80)).filter(|o| !o.is_empty()).collect();
+                    if question.is_empty() || !(2..=8).contains(&options.len()) {
+                        return bad("A poll needs a question and two to eight choices.");
+                    }
+                    *slot = Some(Poll { by: id, by_nick: nick, question, options, votes: HashMap::new(), closed: false });
+                }
+                T_POLL_VOTE => {
+                    let Some(p) = slot.as_mut().filter(|p| !p.closed) else {
+                        return Err((ERR_NOT_FOUND, "There is no poll running here.".into()));
+                    };
+                    let choice = m.get_u32(F_COUNT).unwrap_or(u32::MAX) as usize;
+                    if choice >= p.options.len() {
+                        return bad("That is not one of the choices.");
+                    }
+                    p.votes.insert(voter, choice);
+                }
+                T_POLL_CLOSE => {
+                    let Some(p) = slot.as_mut().filter(|p| !p.closed) else {
+                        return Err((ERR_NOT_FOUND, "There is no poll running here.".into()));
+                    };
+                    if p.by != id && !can(P_KICK) {
+                        return deny("close someone else's poll");
+                    }
+                    p.closed = true;
+                }
+                _ => {
+                    // GET: the poll as it stands, and which choice is yours
+                    return Ok(match slot.as_ref() {
+                        Some(p) => {
+                            let r = poll_fields(ok, room, p);
+                            match p.votes.get(&voter) {
+                                Some(v) => r.u32(F_COUNT, *v as u32),
+                                None => r,
+                            }
+                        }
+                        None => ok,
+                    });
+                }
+            }
+            let ev = poll_fields(Msg::new(E_POLL, 0), room, slot.as_ref().unwrap());
+            State::send_to(g, &ev, &members);
+            Ok(ok)
+        }
+
+        T_CONFIG_GET => {
+            if !can(P_ACCOUNTS) {
+                return deny("see the server's settings");
+            }
+            let cfg = st.cfg();
+            let mut r = ok;
+            for (key, value, kind, help) in settings(&cfg) {
+                r = r.str(F_SETTING, &format!("{key}\n{kind}\n{help}\n{value}"));
+            }
+            Ok(r)
+        }
+
+        T_CONFIG_SET => {
+            if !can(P_ACCOUNTS) {
+                return deny("change the server's settings");
+            }
+            let key = m.get_str(F_NAME).unwrap_or("");
+            let value = m.get_str(F_TEXT).unwrap_or("");
+            let mut cfg = (*st.cfg()).clone();
+            set_setting(&mut cfg, key, value).map_err(|e| (ERR_BAD_REQUEST, e))?;
+            let text = toml::to_string_pretty(&cfg).map_err(|e| (ERR_INTERNAL, e.to_string()))?;
+            let path = st.dir.join("config.toml");
+            let tmp = st.dir.join("config.toml.tmp");
+            std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| (ERR_INTERNAL, format!("Could not save the settings: {e}")))?;
+            *st.cfgs.write().unwrap() = Arc::new(cfg);
+            let mut g = st.inner.lock().unwrap();
+            st.log(&mut g, format!("{author} changed the setting \"{key}\""));
+            Ok(ok)
+        }
+
         _ => bad("Unknown request."),
     }
 }
@@ -1735,6 +2100,125 @@ fn new_token(st: &Arc<State>, x: Xfer) -> [u8; 16] {
 
 /// A transfer runs on its own connection: one T_XFER frame carrying the
 /// single-use token, one reply frame, then raw file bytes.
+/// Keeps one transfer under a speed limit by sleeping between pieces.
+struct Pace {
+    limit: u64, // bytes a second, 0 = none
+    start: Instant,
+    done: u64,
+}
+
+impl Pace {
+    fn new(kbps: u64) -> Pace {
+        Pace { limit: kbps.saturating_mul(1024), start: Instant::now(), done: 0 }
+    }
+    /// Pieces of about a quarter second each, so a slow limit is smooth.
+    fn chunk(&self, max: usize) -> usize {
+        if self.limit == 0 { max } else { ((self.limit / 4).max(1024) as usize).min(max) }
+    }
+    async fn sent(&mut self, n: usize) {
+        self.done += n as u64;
+        if self.limit > 0 {
+            let due = Duration::from_secs_f64(self.done as f64 / self.limit as f64);
+            if let Some(wait) = due.checked_sub(self.start.elapsed()) {
+                tokio::time::sleep(wait.min(Duration::from_secs(5))).await;
+            }
+        }
+    }
+}
+
+/// The settings an administrator can change from a client, in the order
+/// shown: (name, value, kind, what it does). Kinds: text, lines, yesno,
+/// number, or a list of choices separated by "|".
+fn settings(c: &Config) -> Vec<(&'static str, String, &'static str, &'static str)> {
+    let yn = |b: bool| if b { "yes".to_string() } else { "no".to_string() };
+    vec![
+        ("name", c.name.clone(), "text", "The server's name."),
+        ("motd", c.motd.clone(), "text", "One line shown in chat when someone connects."),
+        ("description", c.description.clone(), "text", "Shown next to the name on trackers."),
+        ("welcome", c.welcome.clone(), "lines", "Welcome text or rules shown in a window on connecting. Empty for none."),
+        ("require_agreement", yn(c.require_agreement), "yesno", "People must accept the welcome text before they can do anything."),
+        ("allow_guest", yn(c.allow_guest), "yesno", "Let people in without an account."),
+        ("registration", c.registration.clone(), "closed|open|approval", "Whether people may create their own account."),
+        ("max_users", c.max_users.to_string(), "number", "How many people may be connected at once."),
+        ("allow_pictures", yn(c.allow_pictures), "yesno", "Profile pictures."),
+        ("allow_chat_pictures", yn(c.allow_chat_pictures), "yesno", "Small pictures in chat."),
+        ("allow_voice", yn(c.allow_voice), "yesno", "Voice in rooms and private calls."),
+        ("allow_music", yn(c.allow_music), "yesno", "Music in rooms."),
+        ("history_lines", c.history_lines.to_string(), "number", "Lines of main chat kept for people who connect later."),
+        ("upload_quota_mb", c.upload_quota_mb.to_string(), "number", "Megabytes each account may upload in total (0 = no limit)."),
+        ("download_kbps", c.download_kbps.to_string(), "number", "Speed limit for each download, in kB/s (0 = none)."),
+        ("upload_kbps", c.upload_kbps.to_string(), "number", "Speed limit for each upload, in kB/s (0 = none)."),
+    ]
+}
+
+fn set_setting(c: &mut Config, key: &str, value: &str) -> Result<(), String> {
+    let yn = |v: &str| match v.trim().to_lowercase().as_str() {
+        "yes" | "true" | "on" | "1" => Ok(true),
+        "no" | "false" | "off" | "0" => Ok(false),
+        _ => Err("Answer yes or no.".to_string()),
+    };
+    let num = |v: &str, max: u64| v.trim().parse::<u64>().ok().filter(|n| *n <= max).ok_or(format!("Give a whole number up to {max}."));
+    match key {
+        "name" => {
+            c.name = clean_line(value, 64);
+            if c.name.is_empty() {
+                return Err("The server needs a name.".into());
+            }
+        }
+        "motd" => c.motd = clean_line(value, 300),
+        "description" => c.description = clean_line(value, 200),
+        "welcome" => c.welcome = clean_text(value, 8000),
+        "require_agreement" => c.require_agreement = yn(value)?,
+        "allow_guest" => c.allow_guest = yn(value)?,
+        "registration" => match value.trim() {
+            v @ ("closed" | "open" | "approval") => c.registration = v.to_string(),
+            _ => return Err("Use closed, open or approval.".into()),
+        },
+        "max_users" => c.max_users = num(value, 100_000)?.max(1) as usize,
+        "allow_pictures" => c.allow_pictures = yn(value)?,
+        "allow_chat_pictures" => c.allow_chat_pictures = yn(value)?,
+        "allow_voice" => c.allow_voice = yn(value)?,
+        "allow_music" => c.allow_music = yn(value)?,
+        "history_lines" => c.history_lines = num(value, 10_000)? as usize,
+        "upload_quota_mb" => c.upload_quota_mb = num(value, 100_000_000)?,
+        "download_kbps" => c.download_kbps = num(value, 100_000_000)?,
+        "upload_kbps" => c.upload_kbps = num(value, 100_000_000)?,
+        _ => return Err("That setting cannot be changed from here.".into()),
+    }
+    Ok(())
+}
+
+/// Delete files older than their folder's expire_days. Returns how many went.
+fn expire_files(st: &State) -> u32 {
+    fn walk(dir: &Path, cutoff: SystemTime, depth: u32) -> u32 {
+        let mut n = 0;
+        let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(meta) = p.symlink_metadata() else { continue };
+            if meta.is_dir() {
+                if depth < 32 {
+                    n += walk(&p, cutoff, depth + 1);
+                }
+            } else if meta.is_file() && !is_part_file(&p) && meta.modified().map(|t| t < cutoff).unwrap_or(false) && std::fs::remove_file(&p).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+    let mut n = 0;
+    for r in st.cfg().folders.iter().filter(|r| r.expire_days > 0) {
+        let Ok(dir) = st.resolve(&r.path, true) else { continue };
+        if dir == st.root && norm(&r.path).is_empty() {
+            continue; // a rule with no folder named never empties the whole share
+        }
+        if let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(r.expire_days as u64 * 86400)) {
+            n += walk(&dir, cutoff, 0);
+        }
+    }
+    n
+}
+
 async fn transfer(mut tls: Tls, st: Arc<State>, first: Msg) -> Res<()> {
     let token: Option<[u8; 16]> = first.get(F_TOKEN).and_then(|b| b.try_into().ok());
     let x = token.and_then(|t| st.inner.lock().unwrap().xfers.remove(&t)).filter(|x| x.expires > Instant::now());
@@ -1751,14 +2235,16 @@ async fn transfer(mut tls: Tls, st: Arc<State>, first: Msg) -> Res<()> {
             f.seek(io::SeekFrom::Start(x.offset)).await?;
             send_now(&mut tls, ok).await?;
             let mut left = x.size - x.offset;
+            let mut pace = Pace::new(st.cfg().download_kbps);
             while left > 0 {
-                let want = left.min(buf.len() as u64) as usize;
+                let want = left.min(pace.chunk(buf.len()) as u64) as usize;
                 let n = f.read(&mut buf[..want]).await?;
                 if n == 0 {
                     break; // file shrank underneath us
                 }
                 timeout(stall, tls.write_all(&buf[..n])).await??;
                 left -= n as u64;
+                pace.sent(n).await;
             }
             tls.flush().await?;
             let _ = tls.shutdown().await;
@@ -1783,8 +2269,9 @@ async fn transfer(mut tls: Tls, st: Arc<State>, first: Msg) -> Res<()> {
             f.seek(io::SeekFrom::Start(x.offset)).await?;
             send_now(&mut tls, ok).await?;
             let mut left = x.size - x.offset;
+            let mut pace = Pace::new(st.cfg().upload_kbps);
             while left > 0 {
-                let want = left.min(buf.len() as u64) as usize;
+                let want = left.min(pace.chunk(buf.len()) as u64) as usize;
                 let n = timeout(stall, tls.read(&mut buf[..want])).await??;
                 if n == 0 {
                     f.flush().await?;
@@ -1792,6 +2279,7 @@ async fn transfer(mut tls: Tls, st: Arc<State>, first: Msg) -> Res<()> {
                 }
                 f.write_all(&buf[..n]).await?;
                 left -= n as u64;
+                pace.sent(n).await; // reading slowly is what slows the sender down
             }
             f.flush().await?;
             f.sync_all().await?;
@@ -1913,7 +2401,7 @@ fn user_command(dir: &Path, args: &[String]) -> Res<()> {
                 }
             }
             let pw = read_password(&format!("Password for {n}: "))?;
-            accounts.insert(n.clone(), Account { hash: hash_password(&pw), perms, pending: false });
+            accounts.insert(n.clone(), Account { hash: hash_password(&pw), perms, pending: false, about: String::new() });
             println!("added {n}");
         }
         (Some("passwd"), Some(n)) => {
@@ -1978,7 +2466,7 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
         assets: load_assets(&dir),
         ..Default::default()
     };
-    let st = Arc::new(State { root: dir.join("files").canonicalize()?, dir, cfg: cfg.clone(), inner: Mutex::new(inner) });
+    let st = Arc::new(State { root: dir.join("files").canonicalize()?, dir, cfgs: RwLock::new(Arc::new(cfg.clone())), inner: Mutex::new(inner) });
 
     let swept = sweep_parts(&st.root, 0);
     if swept > 0 {
@@ -2000,6 +2488,22 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
                     g.history_dirty = false;
                     st.save_json("history.json", &g.history);
                 }
+            }
+        });
+    }
+
+    {
+        // files in folders with expire_days are removed once they are that old
+        let st = st.clone();
+        tokio::spawn(async move {
+            loop {
+                let st2 = st.clone();
+                let n = tokio::task::spawn_blocking(move || expire_files(&st2)).await.unwrap_or(0);
+                if n > 0 {
+                    let mut g = st.inner.lock().unwrap();
+                    st.log(&mut g, format!("removed {n} expired file(s)"));
+                }
+                tokio::time::sleep(Duration::from_secs(3600)).await;
             }
         });
     }
@@ -2119,15 +2623,15 @@ async fn announce(st: &Arc<State>, entry: &str) -> Res<()> {
     let mut tls = timeout(Duration::from_secs(10), tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp)).await??;
     let users = st.inner.lock().unwrap().users.len() as u32;
     let mut m = Msg::new(T_TRK_REGISTER, 1)
-        .str(F_NAME, &st.cfg.name)
-        .str(F_TEXT, &st.cfg.description)
-        .u16(F_PORT, st.cfg.port)
+        .str(F_NAME, &st.cfg().name)
+        .str(F_TEXT, &st.cfg().description)
+        .u16(F_PORT, st.cfg().port)
         .u32(F_COUNT, users);
-    if !st.cfg.public_host.is_empty() {
-        m = m.str(F_HOST, &st.cfg.public_host);
+    if !st.cfg().public_host.is_empty() {
+        m = m.str(F_HOST, &st.cfg().public_host);
     }
-    if !st.cfg.tracker_password.is_empty() {
-        m = m.str(F_PASSWORD, &st.cfg.tracker_password);
+    if !st.cfg().tracker_password.is_empty() {
+        m = m.str(F_PASSWORD, &st.cfg().tracker_password);
     }
     tls.write_all(&m.encode()).await?;
     tls.flush().await?;

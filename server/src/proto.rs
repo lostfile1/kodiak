@@ -54,6 +54,18 @@ pub const T_PING: u16 = 0x7f;
 pub const T_ASSET_LIST: u16 = 0x80;
 pub const T_ASSET_GET: u16 = 0x81;
 pub const T_ASSET_SET: u16 = 0x82;
+pub const T_TYPING: u16 = 0x90;
+pub const T_POLL_CREATE: u16 = 0x91;
+pub const T_POLL_VOTE: u16 = 0x92;
+pub const T_POLL_CLOSE: u16 = 0x93;
+pub const T_POLL_GET: u16 = 0x94;
+pub const T_PICTURE: u16 = 0x95;
+pub const T_BANNER_GET: u16 = 0x96;
+pub const T_AGREE: u16 = 0x97;
+pub const T_CONFIG_GET: u16 = 0x98;
+pub const T_CONFIG_SET: u16 = 0x99;
+pub const T_SET_STATUS: u16 = 0x9a;
+pub const T_USER_INFO: u16 = 0x9b;
 pub const T_OK: u16 = 0x8000;
 pub const T_ERROR: u16 = 0xffff;
 
@@ -77,6 +89,9 @@ pub const E_ROOM_TOPIC: u16 = 0x110;
 pub const E_ASSET_CHANGE: u16 = 0x111;
 pub const E_MUSIC: u16 = 0x112;
 pub const E_MUSIC_INFO: u16 = 0x113;
+pub const E_TYPING: u16 = 0x114;
+pub const E_POLL: u16 = 0x115;
+pub const E_PICTURE: u16 = 0x116;
 
 // Fields.
 pub const F_TEXT: u16 = 1;
@@ -120,6 +135,22 @@ pub const F_BAN: u16 = 38;
 pub const F_KIND: u16 = 39;
 pub const F_DATA: u16 = 40;
 pub const F_ASSET: u16 = 41;
+pub const F_FLAGS: u16 = 42;
+pub const F_OPTION: u16 = 43;
+pub const F_SETTING: u16 = 44;
+pub const F_STATUS: u16 = 45;
+
+/// FLAGS on a user: away from the keyboard.
+pub const UF_AWAY: u32 = 1;
+/// FLAGS on a voice, typing or picture event: it came privately, not through a room.
+pub const FL_PRIVATE: u32 = 1;
+/// FLAGS on a poll: voting has ended.
+pub const FL_CLOSED: u32 = 1;
+/// FLAGS in the login reply: the server has a welcome text; it must be agreed to.
+pub const FL_WELCOME: u32 = 1;
+pub const FL_MUST_AGREE: u32 = 2;
+/// A picture in chat: u16 width, u16 height, then RGB pixels.
+pub const PICTURE_MAX_SIDE: usize = 240;
 
 /// Server-wide extras an administrator uploads.
 pub const KIND_EMOJI: u8 = 1; // 32x32 RGBA, like a profile picture

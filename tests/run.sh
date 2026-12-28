@@ -40,7 +40,15 @@ KODIAK_PASSWORD="$PW" "$KODIAKD" --data "$SCRATCH/srv" user add admin --admin >/
     echo '[[folders]]'
     echo 'path = "Locked"'
     echo 'mode = "readonly"'
+    echo
+    echo '[[folders]]'
+    echo 'path = "Old"'
+    echo 'expire_days = 7'
 } > "$SCRATCH/srv/config.toml"
+mkdir -p "$SCRATCH/srv/files/Old"
+echo new > "$SCRATCH/srv/files/Old/fresh.txt"
+echo old > "$SCRATCH/srv/files/Old/stale.txt"
+touch -d '30 days ago' "$SCRATCH/srv/files/Old/stale.txt"
 
 "$KODIAKD" --data "$SCRATCH/trk" tracker >"$SCRATCH/trk.log" 2>&1 &
 TRK=$!
