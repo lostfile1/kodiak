@@ -67,6 +67,8 @@ static pid_t ffmpeg_open(const char *path, int rate, int channels, int *fd)
         }
         close(p[0]);
         close(p[1]);
+        for (int i = 3; i < 1024; i++)      /* the decoder gets the file and a pipe, not our connections */
+            close(i);
         execlp("ffmpeg", "ffmpeg", "-nostdin", "-v", "quiet", "-protocol_whitelist", "file,pipe",
                "-i", src, "-vn", "-f", "s16le", "-ac", c, "-ar", r, "pipe:1", (char *)NULL);
         _exit(127);
