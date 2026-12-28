@@ -186,6 +186,7 @@ int voice_next_frame(uint8_t *out, int max, int *kind) { (void)out; (void)max; (
 void voice_play(uint32_t user, const uint8_t *data, int len) { (void)user; (void)data; (void)len; }
 void music_play(uint32_t user, const uint8_t *data, int len) { (void)user; (void)data; (void)len; }
 void music_set_muted(int muted) { (void)muted; }
+void audio_set_volume(int which, int percent) { (void)which; (void)percent; }
 int music_start(const char *path) { (void)path; return -1; }
 void music_stop(void) {}
 int music_running(void) { return 0; }
@@ -237,6 +238,12 @@ void voice_init(int notify_fd) { notify = notify_fd; }
 int voice_talking(void) { return talking; }
 const char *voice_error(void) { return err; }
 void music_set_muted(int muted) { music_muted = muted; }
+static int volume[3] = { 100, 100, 100 };
+void audio_set_volume(int which, int percent)
+{
+    if (which >= 0 && which < 3)
+        volume[which] = percent < 0 ? 0 : percent > 200 ? 200 : percent;
+}
 int music_running(void) { return music_on; }
 
 static void poke(char c)
@@ -493,13 +500,13 @@ static void heard(uint64_t key, int channels, uint64_t lead, int gain, const uin
 
 void voice_play(uint32_t user, const uint8_t *data, int len)
 {
-    heard(user, 1, VOICE_LEAD, 100, data, len);
+    heard(user, 1, VOICE_LEAD, volume[0], data, len);
 }
 
 void music_play(uint32_t user, const uint8_t *data, int len)
 {
     if (!music_muted)
-        heard((uint64_t)user | 1ull << 40, 2, MUSIC_LEAD, 60, data, len);
+        heard((uint64_t)user | 1ull << 40, 2, MUSIC_LEAD, 60 * volume[1] / 100, data, len);
 }
 
 void sound_play(const int16_t *in, size_t samples)
@@ -520,7 +527,7 @@ void sound_play(const int16_t *in, size_t samples)
             out[n++] = (int16_t)((a + 2 * b) / 3);
             done++;
         }
-        start |= mix(&w, out, n, 1, VOICE_LEAD, 80);
+        start |= mix(&w, out, n, 1, VOICE_LEAD, 80 * volume[2] / 100);
     }
     pthread_mutex_unlock(&lock);
     if (start)
@@ -557,7 +564,7 @@ static void *music_run(void *arg)
             enqueue(AUDIO_MUSIC, out, len);
         /* the person playing hears it through the same mixer as everyone else */
         pthread_mutex_lock(&lock);
-        int begin = music_muted ? 0 : mix(&w, pcm, OUT_FRAME, 2, MUSIC_LEAD, 60);
+        int begin = music_muted ? 0 : mix(&w, pcm, OUT_FRAME, 2, MUSIC_LEAD, 60 * volume[1] / 100);
         pthread_mutex_unlock(&lock);
         if (begin)
             start_playback();

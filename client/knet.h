@@ -11,6 +11,7 @@
 #define KIND_EMOJI 1                 /* 32x32 RGBA, like a profile picture */
 #define KIND_SOUND 2                 /* 16 kHz mono signed 16-bit samples, four seconds at most */
 #define SOUND_MAX_BYTES (16000 * 2 * 4)
+#define ERR_FULL 6                   /* error code: the server has no room right now */
 #define UF_AWAY 1                    /* FLAGS on a user: away from the keyboard */
 #define FL_PRIVATE 1                 /* FLAGS on voice, typing, picture: sent privately, not through a room */
 #define FL_CLOSED 1                  /* FLAGS on a poll: voting has ended */

@@ -32,6 +32,7 @@ static char room_name[64] = "main chat", cwd[1024];
 static User *users;
 static int nusers;
 static int xpipe[2];
+static int bot;                     /* --bot: lines for a program to read, not a person */
 
 /* the reply call() is waiting for */
 static uint32_t want_txn;
@@ -52,6 +53,8 @@ static void stamp(uint64_t when)
 {
     char ts[16];
     time_t t = when ? (time_t)when : time(NULL);
+    if (bot)
+        return;
     strftime(ts, sizeof ts, "%H:%M", localtime(&t));
     out("[%s] ", ts);
 }
@@ -97,6 +100,112 @@ static char *str(const Msg *m, uint16_t id, int multiline)
     return s;
 }
 
+/* A field for a bot line: one line, no tabs, so fields stay apart. */
+static char *flat(char *s)
+{
+    for (char *p = s; *p; p++)
+        if (*p == '\t' || *p == '\n' || *p == '\r')
+            *p = ' ';
+    return s;
+}
+
+static void poll_out(const Msg *m)
+{
+    char *q = str(m, F_TEXT, 0), *by = str(m, F_NICK, 0);
+    uint32_t flags = 0;
+    size_t pos = 0, l;
+    uint16_t id;
+    const uint8_t *d;
+    int n = 0;
+    msg_get_u32(m, F_FLAGS, &flags);
+    if (bot)
+        out("poll\t%s\t%s\t%s", flags & FL_CLOSED ? "closed" : "open", flat(by), flat(q));
+    else {
+        stamp(0);
+        out("-- poll by %s%s: %s\n", by, flags & FL_CLOSED ? " (ended)" : "", q);
+    }
+    while (msg_next(m, &pos, &id, &d, &l))
+        if (id == F_OPTION && l > 4) {
+            char *o = malloc(l - 3);
+            memcpy(o, d + 4, l - 4);
+            o[l - 4] = 0;
+            text_clean(o, 0);
+            if (bot)
+                out("\t%s=%u", flat(o), rd32(d));
+            else
+                out("       %d) %s - %u\n", ++n, o, rd32(d));
+            free(o);
+        }
+    if (bot)
+        out("\n");
+    else if (!(flags & FL_CLOSED))
+        out("       vote with /vote N\n");
+    free(q);
+    free(by);
+}
+
+/* The same events as below, one per line with tabs between the fields,
+ * for a program: kind, then what belongs to it. Our own lines are left
+ * out, so a bot that answers chat does not talk to itself. */
+static void bot_event(const Msg *m, uint32_t uid, uint32_t rid)
+{
+    size_t l;
+    const uint8_t *d;
+    char *nick = str(m, F_NICK, 0), *text = str(m, F_TEXT, 1);
+    flat(nick);
+    flat(text);
+    switch (m->type) {
+    case E_CHAT:
+        d = msg_get(m, F_EMOTE, &l);
+        if (uid != my_id)
+            out("%s\t%s\t%s\t%s\n", d && l == 1 && d[0] == 1 ? "emote" : "chat", rid ? "room" : "main", nick, text);
+        break;
+    case E_PM: out("pm\t%s\t%s\n", nick, text); break;
+    case E_MAIL: {
+        char *from = str(m, F_AUTHOR, 0);
+        out("mail\t%s\t%s\n", flat(from), text);
+        free(from);
+        break;
+    }
+    case E_USER_JOIN:
+    case E_USER_CHANGE:
+        if ((d = msg_get(m, F_USER, &l)) && l >= 10) {
+            int known = find_user(rd32(d)) != NULL;
+            char before[100];
+            snprintf(before, sizeof before, "%s", known ? nick_of(rd32(d)) : "");
+            put_user(d, l);
+            if (!known)
+                out("join\t%s\n", nick_of(rd32(d)));
+            else if (strcmp(before, nick_of(rd32(d))))
+                out("nick\t%s\t%s\n", before, nick_of(rd32(d)));
+        }
+        break;
+    case E_USER_LEAVE:
+        out("leave\t%s\n", nick_of(uid));
+        for (int i = 0; i < nusers; i++)
+            if (users[i].id == uid) {
+                memmove(&users[i], &users[i + 1], sizeof(User) * (size_t)(nusers - i - 1));
+                nusers--;
+                break;
+            }
+        break;
+    case E_ROOM_JOIN: out("roomjoin\t%s\n", nick_of(uid)); break;
+    case E_ROOM_LEAVE: out("roomleave\t%s\n", nick_of(uid)); break;
+    case E_ROOM_TOPIC: out("topic\t%s\t%s\n", nick, text); break;
+    case E_MUSIC_INFO: out("music\t%s\t%s\n", nick_of(uid), text); break;
+    case E_NEWS_POSTED: out("news\n"); break;
+    case E_BROADCAST: out("announce\t%s\n", text); break;
+    case E_PICTURE: if (uid != my_id) out("picture\t%s\t%s\n", rid ? "room" : "main", nick); break;
+    case E_POLL: poll_out(m); break;
+    case E_KICKED:
+        out("kicked\t%s\n", text);
+        exit(0);
+    default: break;
+    }
+    free(nick);
+    free(text);
+}
+
 static void on_event(const Msg *m)
 {
     uint32_t uid = 0, rid = 0;
@@ -104,6 +213,10 @@ static void on_event(const Msg *m)
     const uint8_t *d;
     msg_get_u32(m, F_USER_ID, &uid);
     msg_get_u32(m, F_ROOM_ID, &rid);
+    if (bot) {
+        bot_event(m, uid, rid);
+        return;
+    }
     switch (m->type) {
     case E_CHAT: {
         char *nick = str(m, F_NICK, 0), *text = str(m, F_TEXT, 0);
@@ -186,6 +299,16 @@ static void on_event(const Msg *m)
         free(t);
         break;
     }
+    case E_POLL:
+        poll_out(m);
+        break;
+    case E_PICTURE: {
+        char *nick = str(m, F_NICK, 0);
+        stamp(0);
+        out("-- %s showed a picture (not seen in a terminal)\n", nick);
+        free(nick);
+        break;
+    }
     case E_NEWS_POSTED:
         stamp(0);
         out("-- there is a new post on the news board (/news)\n");
@@ -227,7 +350,7 @@ static void on_frame(const Msg *m, void *ud)
 
 static void lost(void)
 {
-    out("\nThe connection to the server was lost.\n");
+    out(bot ? "lost\n" : "\nThe connection to the server was lost.\n");
     exit(1);
 }
 
@@ -313,9 +436,17 @@ static int trusted(const uint8_t *fp)
             "Someone may be intercepting the connection, or the server was reinstalled.\n", key);
     else
         out("First connection to %s.\n", key);
-    out("Fingerprint: %s\nTrust it? (yes/no) ", text);
-    if (!fgets(answer, sizeof answer, stdin) || strncasecmp(answer, "y", 1))
-        return 0;
+    if (bot) {
+        if (seen_other) {
+            fprintf(stderr, "kodiak-cli: refusing to connect; remove the old line for %s from %s if the change is expected\n", key, path);
+            return 0;
+        }
+        fprintf(stderr, "kodiak-cli: trusting %s from now on, fingerprint %s\n", key, text);
+    } else {
+        out("Fingerprint: %s\nTrust it? (yes/no) ", text);
+        if (!fgets(answer, sizeof answer, stdin) || strncasecmp(answer, "y", 1))
+            return 0;
+    }
     char parent[1024];
     snprintf(parent, sizeof parent, "%s", dir);
     char *slash = strrchr(parent, '/');
@@ -567,6 +698,8 @@ static void help(void)
         "  /news   /read N   /post SUBJECT | TEXT   /reply N | TEXT\n"
         "  /members                  everyone with an account\n"
         "  /mail NAME TEXT           leave a message for someone who is away\n"
+        "  /poll QUESTION | A | B    ask everyone here  /vote N   /endpoll\n"
+        "  /away                     mark yourself away, or back\n"
         "  /passwd                   change your password\n"
         "  /quit\n");
 }
@@ -588,6 +721,38 @@ static void command(Buf *b, char *line)
         exit(0);
     else if (!strcmp(line, "/who"))
         cmd_who();
+    else if (!strcmp(line, "/away")) {
+        static int away;
+        away = !away;
+        t = next(b, T_SET_STATUS);
+        msg_u32(b, F_FLAGS, away ? UF_AWAY : 0);
+        if (call(b, t))
+            out(away ? "You are marked away.\n" : "You are back.\n");
+    } else if (!strcmp(line, "/poll") && *arg) {
+        int n = 0;
+        char *save = NULL;
+        t = next(b, T_POLL_CREATE);
+        msg_u32(b, F_ROOM_ID, room);
+        for (char *part = strtok_r(arg, "|", &save); part; part = strtok_r(NULL, "|", &save)) {
+            while (*part == ' ')
+                part++;
+            size_t pl = strlen(part);
+            while (pl && part[pl - 1] == ' ')
+                part[--pl] = 0;
+            if (*part)
+                msg_str(b, n++ ? F_NAME : F_TEXT, part);
+        }
+        call(b, t);
+    } else if (!strcmp(line, "/vote") && *arg) {
+        t = next(b, T_POLL_VOTE);
+        msg_u32(b, F_ROOM_ID, room);
+        msg_u32(b, F_COUNT, (uint32_t)(atoi(arg) - 1));
+        call(b, t);
+    } else if (!strcmp(line, "/endpoll")) {
+        t = next(b, T_POLL_CLOSE);
+        msg_u32(b, F_ROOM_ID, room);
+        call(b, t);
+    }
     else if (!strcmp(line, "/me") && *arg) {
         t = next(b, T_CHAT_SEND);
         if (room)
@@ -785,10 +950,16 @@ int main(int argc, char **argv)
             login = argv[++i];
         else if (!strcmp(argv[i], "-n") && i + 1 < argc)
             nick = argv[++i];
+        else if (!strcmp(argv[i], "--bot"))
+            bot = 1;
         else if (argv[i][0] == '-' || host[0]) {
             puts("kodiak-cli - terminal client for Kodiak servers\n\n"
-                 "usage: kodiak-cli [-l LOGIN] [-n NICK] host[:port]\n\n"
-                 "Without -l you join as a guest. Type /help once connected.");
+                 "usage: kodiak-cli [--bot] [-l LOGIN] [-n NICK] host[:port]\n\n"
+                 "Without -l you join as a guest. Type /help once connected.\n"
+                 "The password is asked for, or taken from $KODIAK_PASSWORD.\n\n"
+                 "--bot is for scripts: what happens is printed one event to a line,\n"
+                 "fields separated by tabs (chat, pm, join, leave, ...), and lines\n"
+                 "read from standard input are said or run as commands.");
             return strcmp(argv[i], "-h") != 0;
         } else {
             snprintf(host, sizeof host, "%s", argv[i]);
@@ -807,9 +978,12 @@ int main(int argc, char **argv)
     if (pipe(xpipe))
         return 1;
     if (*login) {
-        char *p = getpass("Password: ");
-        snprintf(pass, sizeof pass, "%s", p ? p : "");
+        const char *env = getenv("KODIAK_PASSWORD");
+        char *p = env ? NULL : bot ? NULL : getpass("Password: ");
+        snprintf(pass, sizeof pass, "%s", env ? env : p ? p : "");
     }
+    if (bot)
+        setvbuf(stdout, NULL, _IOLBF, 0);
     if (!(conn = open_trusted()))
         return 1;
 
@@ -832,8 +1006,30 @@ int main(int argc, char **argv)
     char *name = str(&m, F_SERVER_NAME, 0), *motd = str(&m, F_MOTD, 0), *mine = str(&m, F_NICK, 0);
     msg_get_u32(&m, F_USER_ID, &my_id);
     msg_get_u32(&m, F_PERMS, &perms);
-    out("Connected to %s as %s.\n%s\nType /help for commands.\n\n", name, mine, motd);
+    uint32_t lflags = 0;
+    msg_get_u32(&m, F_FLAGS, &lflags);
+    if (bot)
+        out("connected\t%s\t%s\n", flat(name), flat(mine));
+    else
+        out("Connected to %s as %s.\n%s\nType /help for commands.\n\n", name, mine, motd);
     conn_set_nonblocking(conn);
+    if (lflags & FL_WELCOME) {
+        /* the server's welcome text; some servers want it accepted first */
+        uint32_t wt = next(&b, T_BANNER_GET);
+        if (call(&b, wt)) {
+            char *w = str(&reply, F_TEXT, 1), yes[16];
+            if (!bot)
+                out("%s\n\n", w);
+            if (lflags & FL_MUST_AGREE) {
+                if (bot ? getenv("KODIAK_ACCEPT") == NULL : (out("Accept this to continue? (yes/no) "), !fgets(yes, sizeof yes, stdin) || strncasecmp(yes, "y", 1))) {
+                    out(bot ? "refused\tthis server wants its welcome text accepted; set KODIAK_ACCEPT=1 once you have read it\n" : "Not accepted; leaving.\n");
+                    return 1;
+                }
+                call(&b, next(&b, T_AGREE));
+            }
+            free(w);
+        }
+    }
 
     if (call(&b, next(&b, T_USER_LIST))) {
         size_t pos = 0, l;
@@ -845,7 +1041,7 @@ int main(int argc, char **argv)
     }
     uint32_t t = next(&b, T_CHAT_HISTORY);
     msg_u32(&b, F_ROOM_ID, 0);
-    if (call(&b, t)) {
+    if (!bot && call(&b, t)) {
         size_t pos = 0, l;
         uint16_t id;
         const uint8_t *d;

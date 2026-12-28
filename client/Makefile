@@ -23,6 +23,7 @@ kodiak-cli: cli.c knet.c knet.h
 	$(CC) -O2 -Wall -Wextra -std=gnu11 $(shell pkg-config --cflags openssl) -o $@ cli.c knet.c $(shell pkg-config --libs openssl) -lpthread
 
 main.o knet.o voice.o: knet.h voice.h
+main.o: comfort.inc social.inc
 
 install: all
 	install -Dm755 kodiak $(DESTDIR)$(PREFIX)/bin/kodiak
