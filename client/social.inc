@@ -554,12 +554,12 @@ static void got_typing(const Msg *m, uint32_t uid)
         Room *r = find_room(rid);
         if (r) {
             r->typing_until = now_s() + 5;
-            snprintf(r->typing_nick, sizeof r->typing_nick, "%s", u->nick);
+            copy_str(r->typing_nick, sizeof r->typing_nick, u->nick);
             room_title(r);
         }
     } else {
         A.typing_until = now_s() + 5;
-        snprintf(A.typing_nick, sizeof A.typing_nick, "%s", u->nick);
+        copy_str(A.typing_nick, sizeof A.typing_nick, u->nick);
         update_status();
     }
 }
@@ -682,8 +682,8 @@ static void got_poll(const Msg *m, int event, uint32_t asked_room)
         p->have = 1;
         p->closed = (flags & FL_CLOSED) != 0;
         p->mine = -1;
-        snprintf(p->q, sizeof p->q, "%s", q);
-        snprintf(p->by, sizeof p->by, "%s", by);
+        copy_str(p->q, sizeof p->q, q);
+        copy_str(p->by, sizeof p->by, by);
         while (msg_next(m, &pos, &id, &d, &l))
             if (id == F_OPTION && l > 4 && p->nopt < 8) {
                 p->votes[p->nopt] = rd32(d);
@@ -736,7 +736,7 @@ static void poll_create(uint32_t room, const char *spec, WMWindow *owner)
     int n = 0;
     if (!need_conn())
         return;
-    snprintf(buf, sizeof buf, "%s", spec);
+    copy_str(buf, sizeof buf, spec);
     begin(T_POLL_CREATE);
     msg_u32(&rq, F_ROOM_ID, room);
     for (part = strtok_r(buf, "|", &save); part; part = strtok_r(NULL, "|", &save)) {
@@ -1016,7 +1016,7 @@ static void settings_select(WMWidget *w, void *d)
     else if (strchr(s->kind, '|'))
         snprintf(hint, sizeof hint, "%s  (one of: %s)", s->help, s->kind);
     else
-        snprintf(hint, sizeof hint, "%s", s->help);
+        copy_str(hint, sizeof hint, s->help);
     WMSetLabelText(A.sethelp, hint);
     WMSetTextFieldText(A.setfield, lines ? "" : s->value);
     WMClearText(A.settext);
@@ -1047,9 +1047,9 @@ static void got_settings(const Msg *m)
                 *kind++ = *help++ = *value++ = 0;
                 A.sets = realloc(A.sets, sizeof(Setting) * (size_t)(A.nsets + 1));
                 Setting *s = &A.sets[A.nsets++];
-                snprintf(s->key, sizeof s->key, "%s", all);
-                snprintf(s->kind, sizeof s->kind, "%s", kind);
-                snprintf(s->help, sizeof s->help, "%s", help);
+                copy_str(s->key, sizeof s->key, all);
+                copy_str(s->kind, sizeof s->kind, kind);
+                copy_str(s->help, sizeof s->help, help);
                 text_clean(s->key, 0);
                 text_clean(s->kind, 0);
                 text_clean(s->help, 0);

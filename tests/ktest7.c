@@ -268,6 +268,21 @@ int main(int argc, char **argv)
     CHECK(rq(&bo, T_KEY_DEL, "b", F_SIGN_KEY, crypt_signkey(), 32) && !in(&x, "bob", "", "Bob2", 1), "a removed key no longer works");
     conn_close(x.c);
 
+    /* ---- a stolen account: a new password from an administrator shuts out the thief's key too */
+    rq(&a, T_ACCT_SET, "ss4", F_LOGIN, "carl", F_PASSWORD, "carl-password", F_PERMS, (uint32_t)P_USER);
+    CHECK(in(&x, "carl", "carl-password", "Carl", 0) && rq(&x, T_KEY_ADD, "bss", F_SIGN_KEY, crypt_signkey(), 32, F_NAME, "test", F_PASSWORD, "carl-password"), "another account with a key");
+    { int no = 0, sent = 0;
+      for (int i = 0; i < 40; i++) sent += rq(&x, T_CHAT_SEND, "s", F_TEXT, "again and again");
+      CHECK(sent >= 20 && sent < 30 && !rq(&x, T_CHAT_SEND, "s", F_TEXT, "more"), "nobody can flood the chat");
+      flush(&a); flush(&bo); flush(&g);
+      for (int i = 0; i < 5; i++) no += !rq(&x, T_PASSWD, "ss", F_PASSWORD, "a wrong guess", F_NEW_PASSWORD, "new-password-1");
+      CHECK(no == 5 && !rq(&x, T_PASSWD, "ss", F_PASSWORD, "carl-password", F_NEW_PASSWORD, "new-password-1"), "guessing at the password of someone who left their screen open is cut short"); }
+    conn_close(x.c);
+    CHECK(rq(&a, T_ACCT_SET, "ss", F_LOGIN, "carl", F_PASSWORD, "other-password") && !in(&x, "carl", "", "Carl", 1), "a password reset removes the account's keys");
+    conn_close(x.c);
+    rq(&a, T_ACCT_DELETE, "s", F_LOGIN, "carl");
+    flush(&a);
+
     /* ---- sealed private messages, with a partner in a process of its own */
     setenv("KTEST_DIR", dir, 1);
     flush(&a);

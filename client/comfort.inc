@@ -272,7 +272,7 @@ static void got_user_info(const Msg *m)
              is_ignored(nick) ? ", ignored by you" : "");
     WMSetLabelTextColor(label(A.iwin, line, 12, 58, 356, A.small), A.dark);
     time_t tt = (time_t)since;
-    strftime(when, sizeof when, "%H:%M on %d %b", localtime(&tt));
+    fmt_time(when, sizeof when, "%H:%M on %d %b", tt);
     if (idle < 120)
         snprintf(line, sizeof line, "Connected since %s, active just now", when);
     else
@@ -384,7 +384,7 @@ static void log_name(char *out, size_t n, const char *in)
 static int mkdirs(const char *path)
 {
     char p[1400];
-    snprintf(p, sizeof p, "%s", path);
+    copy_str(p, sizeof p, path);
     for (char *s = p + 1; *s; s++)
         if (*s == '/') {
             *s = 0;
@@ -425,7 +425,7 @@ static void log_chat(WMText *t, const char *nick, const char *text, int emote)
     if (fd < 0)
         return;
     time_t now = time(NULL);
-    strftime(ts, sizeof ts, "%Y-%m-%d %H:%M", localtime(&now));
+    fmt_time(ts, sizeof ts, "%Y-%m-%d %H:%M", now);
     dprintf(fd, emote ? "%s * %s %s\n" : "%s <%s> %s\n", ts, nick, text);
     close(fd);
 }
@@ -705,11 +705,11 @@ static void rc_cancel(void)
 static void rc_remember(const char *host, int port, const char *login, const char *pass, const char *nick)
 {
     char h[256], l[64], p[256], n[100];
-    snprintf(h, sizeof h, "%s", host);
-    snprintf(l, sizeof l, "%s", login);
-    snprintf(p, sizeof p, "%s", pass ? pass : "");
+    copy_str(h, sizeof h, host);
+    copy_str(l, sizeof l, login);
+    copy_str(p, sizeof p, pass ? pass : "");
     A.rc_key = !pass;
-    snprintf(n, sizeof n, "%s", nick);
+    copy_str(n, sizeof n, nick);
     memcpy(A.rc_host, h, sizeof h);
     memcpy(A.rc_login, l, sizeof l);
     memcpy(A.rc_pass, p, sizeof p);

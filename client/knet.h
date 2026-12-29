@@ -2,6 +2,7 @@
 #ifndef KNET_H
 #define KNET_H
 #include <stdint.h>
+#include <time.h>
 #include <stddef.h>
 #include <pthread.h>
 
@@ -93,6 +94,8 @@ int msg_next(const Msg *m, size_t *pos, uint16_t *id, const uint8_t **data, size
 const uint8_t *msg_get(const Msg *m, uint16_t id, size_t *len);
 char *msg_dup_str(const Msg *m, uint16_t id);          /* malloc'd, "" if absent, cleaned as multi-line text */
 void text_clean(char *s, int multiline);               /* make network text safe to draw */
+void fmt_time(char *out, size_t n, const char *fmt, time_t t);     /* strftime in local time; "?" for a time that makes no sense */
+void copy_str(char *out, size_t n, const char *s);      /* as much as fits, never half a letter */
 int msg_get_u32(const Msg *m, uint16_t id, uint32_t *out);
 int msg_get_u64(const Msg *m, uint16_t id, uint64_t *out);
 uint16_t rd16(const uint8_t *p);

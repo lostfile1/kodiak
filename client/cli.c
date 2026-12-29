@@ -57,7 +57,7 @@ static void stamp(uint64_t when)
     time_t t = when ? (time_t)when : time(NULL);
     if (bot)
         return;
-    strftime(ts, sizeof ts, "%H:%M", localtime(&t));
+    fmt_time(ts, sizeof ts, "%H:%M", t);
     out("[%s] ", ts);
 }
 
@@ -781,7 +781,7 @@ static void cmd_news(Buf *b)
         memcpy(subject, d + 18 + al, l - 18 - al < sizeof subject - 1 ? l - 18 - al : sizeof subject - 1);
         text_clean(author, 0);
         text_clean(subject, 0);
-        strftime(date, sizeof date, "%b %d", localtime(&t));
+        fmt_time(date, sizeof date, "%b %d", t);
         out("  %4u  %s%s  (%s, %s)\n", rd32(d), rd32(d + 4) ? "  re: " : "", subject, author, date);
         n++;
     }

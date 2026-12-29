@@ -135,6 +135,26 @@ void text_clean(char *s, int multiline)
     }
 }
 
+/* Times come from the network, and localtime() fails for absurd ones. */
+void fmt_time(char *out, size_t n, const char *fmt, time_t t)
+{
+    struct tm tm;
+    if (!localtime_r(&t, &tm) || !strftime(out, n, fmt, &tm))
+        snprintf(out, n, "? ");
+}
+
+void copy_str(char *out, size_t n, const char *s)
+{
+    size_t l = strlen(s);
+    if (l >= n) {
+        l = n - 1;
+        while (l > 0 && ((unsigned char)s[l] & 0xC0) == 0x80)
+            l--;
+    }
+    memmove(out, s, l);
+    out[l] = 0;
+}
+
 char *msg_dup_str(const Msg *m, uint16_t id)
 {
     size_t l = 0;
@@ -376,8 +396,14 @@ int conn_read_frame(Conn *c, Buf *store, Msg *out)
 
 int conn_pump(Conn *c, void (*cb)(const Msg *m, void *ud), void *ud)
 {
-    int gone = 0;
+    int gone = 0, more;
+again:
+    more = 0;
     for (;;) {
+        if (c->rlen >= MAX_FRAME + 4) {         /* deal with that much first: an endless stream must not fill memory */
+            more = 1;
+            break;
+        }
         if (c->rcap - c->rlen < 16384) {
             c->rcap = c->rcap ? c->rcap * 2 : 65536;
             c->rbuf = realloc(c->rbuf, c->rcap);
@@ -412,6 +438,8 @@ int conn_pump(Conn *c, void (*cb)(const Msg *m, void *ud), void *ud)
         cb(&m, ud);
         free(copy);
     }
+    if (more)
+        goto again;
     return gone ? -1 : 0;
 }
 

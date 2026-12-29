@@ -116,6 +116,34 @@ fn valid_stroke(b: &[u8]) -> bool {
         && b[2..].chunks(4).all(|p| u16::from_be_bytes([p[0], p[1]]) < BOARD_W && u16::from_be_bytes([p[2], p[3]]) < BOARD_H)
 }
 
+/// A password asked for again by someone who is logged in. Wrong ones count
+/// like wrong ones at the login: five, and it is over for a few minutes.
+pub fn password_try(g: &mut Inner, id: u32, login: &str, right: bool, wrong: &str) -> Result<(), (u16, String)> {
+    let ip = g.users.get(&id).map(|s| s.ip).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+    let key = (ip, login.to_string());
+    let (n, last) = g.fails.get(&key).copied().unwrap_or((0, Instant::now()));
+    if n >= 5 && last.elapsed() < Duration::from_secs(300) {
+        return Err((ERR_AUTH, "Too many wrong passwords. Try again in a few minutes.".into()));
+    }
+    if right {
+        g.fails.remove(&key);
+        return Ok(());
+    }
+    g.fails.insert(key, (if last.elapsed() < Duration::from_secs(300) { n + 1 } else { 1 }, Instant::now()));
+    Err((ERR_AUTH, wrong.into()))
+}
+
+/// Nobody types this fast: 25 lines, pictures and the like in five seconds.
+/// Without a limit one person could keep everyone's window busy drawing.
+fn flooding(g: &mut Inner, id: u32) -> bool {
+    let Some(s) = g.users.get_mut(&id) else { return false };
+    if s.said.0.elapsed() > Duration::from_secs(5) {
+        s.said = (Instant::now(), 0);
+    }
+    s.said.1 += 1;
+    s.said.1 > 25
+}
+
 /// The requests this module answers; None for all others.
 pub fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: &Msg) -> Option<Reply> {
     // One place decides whether someone who is muted may do this.
@@ -127,6 +155,10 @@ pub fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str,
         if let Some(why) = silenced(&mut st.inner.lock().unwrap(), id, room) {
             return Some(Err((ERR_DENIED, why)));
         }
+    }
+    let heard = matches!(m.ty, T_CHAT_SEND | T_CHAT_EDIT | T_PM_SEND | T_PICTURE | T_POLL_CREATE | T_ROOM_TOPIC | T_SET_NICK | T_GAME);
+    if heard && perms & P_KICK == 0 && flooding(&mut st.inner.lock().unwrap(), id) {
+        return Some(Err((ERR_DENIED, "Too fast: that was not sent. Wait a few seconds.".into())));
     }
     if !(T_CHAT_EDIT..=T_UDP_OPEN).contains(&m.ty) {
         return None;
@@ -358,17 +390,7 @@ fn answer(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: &M
             drop(guard);
             let right = verify_password(&hash, m.get_str(F_PASSWORD).unwrap_or(""));
             let mut g = st.inner.lock().unwrap();
-            // guesses here count like guesses at the login
-            let ip = g.users.get(&id).map(|s| s.ip).unwrap_or(IpAddr::from([0, 0, 0, 0]));
-            let fails = g.fails.entry((ip, login.to_string())).or_insert((0, Instant::now()));
-            if fails.0 >= 5 {
-                return Err((ERR_AUTH, "Too many wrong passwords. Try again in a few minutes.".into()));
-            }
-            if !right {
-                *fails = (fails.0 + 1, Instant::now());
-                return Err((ERR_AUTH, "The password is not right.".into()));
-            }
-            g.fails.remove(&(ip, login.to_string()));
+            password_try(&mut g, id, login, right, "The password is not right.")?;
             let Some(a) = g.accounts.get_mut(login) else { return deny("have login keys as a guest") };
             if a.keys.iter().any(|k| k.key == key) {
                 return Err((ERR_EXISTS, "This key can already log in to your account.".into()));

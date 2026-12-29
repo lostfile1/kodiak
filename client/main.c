@@ -34,8 +34,9 @@
 #include "crypt.h"
 #include "uvoice.h"
 #include "games.h"
+#include "textwidth.h"
 
-#define KODIAK_VERSION "0.7.0"
+#define KODIAK_VERSION "0.7.1"
 #define PENDING_MAX 4096        /* requests that can be waiting for an answer at once */
 
 enum { TAB_CHAT, TAB_FILES, TAB_NEWS, TAB_XFERS };
@@ -402,6 +403,7 @@ static void alert(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
+    text_clean(buf, 1);
     if (A.nalerts < 16)
         A.alerts[A.nalerts++] = strdup(buf);
 }
@@ -472,7 +474,7 @@ static const char *download_dir(void)
     static char dir[1024];
     char *d = WMGetUDStringForKey(A.ud, "DownloadFolder");
     if (d && *d)
-        snprintf(dir, sizeof dir, "%s", d);
+        copy_str(dir, sizeof dir, d);
     else {
         snprintf(dir, sizeof dir, "%s/Downloads", getenv("HOME") ? getenv("HOME") : ".");
     }
@@ -807,9 +809,11 @@ static void text_tail(WMText *t)
 }
 
 /* Add text in one font and colour. A newline in it starts a new line. */
-static void text_add(WMText *t, WMFont *f, WMColor *c, const char *s)
+static void text_add(WMText *t, WMFont *f, WMColor *c, const char *text)
 {
     int first = 0;
+    char *all = strdup(text), *s = all;
+    text_clean(all, 1);                         /* a name cut to fit a buffer may end in half a letter */
     for (;;) {
         size_t n = strcspn(s, "\n");
         if (n > 60000)
@@ -821,6 +825,7 @@ static void text_add(WMText *t, WMFont *f, WMColor *c, const char *s)
         first = s[n] == '\n';
         s += n + (s[n] == '\n');
     }
+    free(all);
 }
 
 static int text_batch;          /* many lines are being added: scroll once, afterwards */
@@ -854,7 +859,7 @@ static void stamp(WMText *t, uint64_t when)
     time_t tt = when ? (time_t)when : time(NULL);
     int started = WMGetHangedData(t) != NULL;
     text_tail(t);
-    strftime(ts, sizeof ts, started ? "\n%H:%M " : "%H:%M ", localtime(&tt));
+    fmt_time(ts, sizeof ts, started ? "\n%H:%M " : "%H:%M ", tt);
     text_add(t, A.csmall, A.c_dim, ts);
 }
 
@@ -1261,7 +1266,7 @@ static PM *pm_open(uint32_t uid, const char *nick, int focus)
         }
     p = calloc(1, sizeof *p);
     p->uid = uid;
-    snprintf(p->nick, sizeof p->nick, "%s", nick);
+    copy_str(p->nick, sizeof p->nick, nick);
     p->win = WMCreateWindowWithStyle(A.scr, "message",
                                      WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask | WMResizableWindowMask);
     snprintf(title, sizeof title, "Message - %s", nick);
@@ -1401,7 +1406,7 @@ static void files_up(WMWidget *w, void *d)
 {
     (void)w; (void)d;
     char up[1024];
-    snprintf(up, sizeof up, "%s", A.cwd);
+    copy_str(up, sizeof up, A.cwd);
     if (A.search[0]) {                  /* "Up" from search results goes back to the folder */
         reload_files(up);
         return;
@@ -1425,16 +1430,16 @@ static void queue_xfer(int upload, const char *remote, const char *local, const 
     x->id = ++A.next_xid;
     x->upload = upload;
     x->state = XF_WAIT;
-    snprintf(x->remote_dir, sizeof x->remote_dir, "%s", remote);
+    copy_str(x->remote_dir, sizeof x->remote_dir, remote);
     char *cutat = strrchr(x->remote_dir, '/');
     if (cutat)
         *cutat = 0;
     else
         x->remote_dir[0] = 0;
     x->size = size;
-    snprintf(x->remote, sizeof x->remote, "%s", remote);
-    snprintf(x->local, sizeof x->local, "%s", local);
-    snprintf(x->name, sizeof x->name, "%s", name);
+    copy_str(x->remote, sizeof x->remote, remote);
+    copy_str(x->local, sizeof x->local, local);
+    copy_str(x->name, sizeof x->name, name);
     x->notify_fd = A.xpipe[1];
     A.x = realloc(A.x, sizeof(Xfer *) * (A.nx + 1));
     A.x[A.nx++] = x;
@@ -1507,8 +1512,8 @@ static void walk_add(const char *remote, const char *local, int depth)
         return;
     A.walks = realloc(A.walks, sizeof(Walk) * (A.nwalks + 1));
     Walk *w = &A.walks[A.nwalks++];
-    snprintf(w->remote, sizeof w->remote, "%s", remote);
-    snprintf(w->local, sizeof w->local, "%s", local);
+    copy_str(w->remote, sizeof w->remote, remote);
+    copy_str(w->local, sizeof w->local, local);
     w->depth = depth;
 }
 
@@ -1572,7 +1577,7 @@ static void start_folder(File *f)
 {
     char local[2048], remote[1300];
     snprintf(local, sizeof local, "%s/%s", download_dir(), f->name);
-    snprintf(remote, sizeof remote, "%s", f->path);
+    copy_str(remote, sizeof remote, f->path);
     walk_add(remote, local, 0);
     walk_next();
 }
@@ -1651,7 +1656,7 @@ static void upload_path(const char *path_in)
         alert("You are not allowed to upload to this server.");
         return;
     }
-    snprintf(path, sizeof path, "%s", path_in);
+    copy_str(path, sizeof path, path_in);
     while (strlen(path) > 1 && path[strlen(path) - 1] == '/')
         path[strlen(path) - 1] = 0;
     if (stat(path, &sb) || !(S_ISREG(sb.st_mode) || S_ISDIR(sb.st_mode))) {
@@ -1739,7 +1744,7 @@ static void show_info(void)
         return;
     A.info.ready = 0;
     human(A.info.size, sz, sizeof sz);
-    strftime(date, sizeof date, "%Y-%m-%d %H:%M", localtime(&t));
+    fmt_time(date, sizeof date, "%Y-%m-%d %H:%M", t);
     const char *name = strrchr(A.info.path, '/');
     name = name ? name + 1 : A.info.path;
     if (A.info.dir)
@@ -1786,7 +1791,7 @@ static void files_delete(WMWidget *w, void *d)
     snprintf(q, sizeof q, "Delete \"%s\" from the server? This cannot be undone.", A.f[row].name);
     if (WMRunAlertPanel(A.scr, A.win, "Delete", q, "Cancel", "Delete", NULL) != WAPRAlternate)
         return;
-    snprintf(remote, sizeof remote, "%s", A.f[row].path);
+    copy_str(remote, sizeof remote, A.f[row].path);
     begin(T_FILE_DELETE);
     msg_str(&rq, F_PATH, remote);
     submit(K_RELOAD_FILES, NULL, NULL, 0);
@@ -1855,7 +1860,7 @@ static void draw_file(WMList *l, int index, Drawable d, char *text, int state, W
     time_t t = (time_t)f->mtime;
     if (!f->dir)
         human(f->size, sz, sizeof sz);
-    strftime(date, sizeof date, "%Y-%m-%d %H:%M", localtime(&t));
+    fmt_time(date, sizeof date, "%Y-%m-%d %H:%M", t);
     int dw = WMWidthOfString(A.font, "0000-00-00 00:00", 16);
     int sw = WMWidthOfString(A.font, sz, strlen(sz));
     char name[1310];
@@ -1875,22 +1880,19 @@ static void reload_news(void)
     submit(K_NEWS, NULL, NULL, 0);
 }
 
+/* Put the posts in the order they are shown. Each is placed once, whatever
+ * the server says about who answers whom (even each other, in a circle). */
 static void add_thread(Post *src, int n, Post *dst, int *nd, uint32_t parent, int depth)
 {
-    if (parent == 0) {                    /* newest threads first */
-        for (int i = n - 1; i >= 0; i--)
-            if (src[i].parent == 0) {
-                dst[*nd] = src[i];
-                dst[(*nd)++].depth = 0;
-                add_thread(src, n, dst, nd, src[i].id, 1);
-            }
-    } else {                              /* replies oldest first */
-        for (int i = 0; i < n; i++)
-            if (src[i].parent == parent && depth < 30) {
-                dst[*nd] = src[i];
-                dst[(*nd)++].depth = depth;
-                add_thread(src, n, dst, nd, src[i].id, depth + 1);
-            }
+    for (int k = 0; k < n; k++) {
+        int i = depth ? k : n - 1 - k;      /* newest threads first, replies oldest first */
+        if (src[i].parent != parent || src[i].depth || depth > 500)
+            continue;
+        src[i].depth = 1;                   /* taken */
+        dst[*nd] = src[i];
+        dst[(*nd)++].depth = depth;
+        if (src[i].id)
+            add_thread(src, n, dst, nd, src[i].id, depth + 1);
     }
 }
 
@@ -1903,10 +1905,10 @@ static void draw_post(WMList *l, int index, Drawable d, char *text, int state, W
     Post *p = &A.p[index];
     char date[32], who[110];
     time_t t = (time_t)p->time;
-    strftime(date, sizeof date, "%b %d %H:%M", localtime(&t));
+    fmt_time(date, sizeof date, "%b %d %H:%M", t);
     snprintf(who, sizeof who, "%s, %s", p->author, date);
     int ww = WMWidthOfString(A.small, who, strlen(who));
-    int x = r->pos.x + 6 + p->depth * 14, y = r->pos.y + (r->size.height - (int)WMFontHeight(A.font)) / 2;
+    int x = r->pos.x + 6 + (p->depth < 12 ? p->depth : 12) * 14, y = r->pos.y + (r->size.height - (int)WMFontHeight(A.font)) / 2;
     if (p->depth) {
         GC gc = WMColorGC(A.dark);
         XDrawLine(A.dpy, d, gc, x - 8, r->pos.y + 2, x - 8, r->pos.y + r->size.height / 2);
@@ -2039,7 +2041,7 @@ static void news_reply(WMWidget *w, void *d)
         return;
     char s[220];
     if (!strncmp(A.p[row].subject, "Re: ", 4))
-        snprintf(s, sizeof s, "%s", A.p[row].subject);
+        copy_str(s, sizeof s, A.p[row].subject);
     else
         snprintf(s, sizeof s, "Re: %s", A.p[row].subject);
     s[119] = 0;
@@ -2406,7 +2408,7 @@ static Room *room_open(uint32_t id, const char *name)
     char title[100];
     Room *r = calloc(1, sizeof *r);
     r->id = id;
-    snprintf(r->name, sizeof r->name, "%s", name);
+    copy_str(r->name, sizeof r->name, name);
     r->win = WMCreateWindowWithStyle(A.scr, "room",
                                      WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask | WMResizableWindowMask);
     snprintf(title, sizeof title, "Room - %s", name);
@@ -2484,9 +2486,9 @@ static void got_room_join(const Msg *m, const char *password)
             r = room_open(id, name);
         char *playing = msg_dup_str(m, F_SUBJECT);
         text_clean(playing, 0);
-        snprintf(r->topic, sizeof r->topic, "%s", topic);
-        snprintf(r->password, sizeof r->password, "%s", password ? password : "");
-        snprintf(r->music, sizeof r->music, "%s", playing);
+        copy_str(r->topic, sizeof r->topic, topic);
+        copy_str(r->password, sizeof r->password, password ? password : "");
+        copy_str(r->music, sizeof r->music, playing);
         r->dj = 0;
         msg_get_u32(m, F_PARENT_ID, &r->dj);
         free(playing);
@@ -2721,7 +2723,7 @@ static void tracker_fetch(WMWidget *w, void *d)
     (void)w; (void)d;
     char *addr = field(A.taddr), host[256];
     int port = K_TRACKER_PORT;
-    snprintf(host, sizeof host, "%s", addr);
+    copy_str(host, sizeof host, addr);
     char *colon = strrchr(host, ':');
     if (colon && strchr(host, ':') == colon) {
         *colon = 0;
@@ -3158,7 +3160,7 @@ static void profile_save(WMWidget *w, void *d)
             msg_put(&rq, F_AVATAR, A.pic, A.has_pic ? AVATAR_BYTES : 0);
             submit(K_NONE, NULL, NULL, 0);
         }
-        snprintf(A.nick, sizeof A.nick, "%s", nick);
+        copy_str(A.nick, sizeof A.nick, nick);
         update_status();
     }
     wfree(nick);
@@ -3241,7 +3243,7 @@ static int say(const char *text, int force)
             clean[n++] = ' ';
     }
     clean[n] = 0;
-    snprintf(cmdline, sizeof cmdline, "%s", cmd && *cmd ? cmd : "zack");
+    copy_str(cmdline, sizeof cmdline, cmd && *cmd ? cmd : "zack");
     for (char *tok = strtok(cmdline, " "); tok && argc < 14; tok = strtok(NULL, " "))
         argv[argc++] = tok;
     if (!n || !argc || !in_path(argv[0]))
@@ -3368,7 +3370,7 @@ static void mail_show(const char *from, const char *text, uint64_t when)
         place(A.mtext, 8, 8, 424, 284);
         show_window(A.mwin);
     }
-    strftime(date, sizeof date, "%A %B %d at %H:%M", localtime(&t));
+    fmt_time(date, sizeof date, "%A %B %d at %H:%M", t);
     snprintf(head, sizeof head, fresh ? "From %s, %s" : "\n \nFrom %s, %s", from, date);
     char *body = malloc(strlen(text) + 2);
     sprintf(body, "\n%s", text);
@@ -3707,7 +3709,7 @@ static void got_log(const Msg *m)
         size_t nl = rd16(line[i] + 9), tl = len[i] - 11 - nl;
         char when[40], *text = malloc(tl + 1);
         time_t t = (time_t)rd64(line[i]);
-        strftime(when, sizeof when, i == n - 1 ? "%b %d %H:%M:%S  " : "\n%b %d %H:%M:%S  ", localtime(&t));
+        fmt_time(when, sizeof when, i == n - 1 ? "%b %d %H:%M:%S  " : "\n%b %d %H:%M:%S  ", t);
         memcpy(text, line[i] + 11 + nl, tl);
         text[tl] = 0;
         text_clean(text, 0);
@@ -4293,7 +4295,7 @@ static void music_go(const char *path, const char *title)
         music_tell("");
         A.nmq = 0;
     } else
-        snprintf(A.music_title, sizeof A.music_title, "%s", title);
+        copy_str(A.music_title, sizeof A.music_title, title);
     music_fill();
 }
 
@@ -4315,7 +4317,7 @@ static void music_enqueue(const char *path)
     memset(&t, 0, sizeof t);
     if (strlen(path) >= sizeof t.path || A.nmq >= 500)
         return;
-    snprintf(t.path, sizeof t.path, "%s", path);
+    copy_str(t.path, sizeof t.path, path);
     snprintf(t.title, sizeof t.title, "%.120s", base ? base + 1 : path);
     char *dot = strrchr(t.title, '.');
     if (dot && dot != t.title)
@@ -4498,7 +4500,7 @@ static void music_command(Room *r, const char *s)
         if (f[0] == '~' && f[1] == '/' && home)
             snprintf(path, sizeof path, "%s%s", home, f + 1);
         else
-            snprintf(path, sizeof path, "%s", f);
+            copy_str(path, sizeof path, f);
         if (stat(path, &sb) || !S_ISREG(sb.st_mode))
             text_note(r->text, "That file was not found. Give the whole path, as in /play ~/Music/song.ogg");
         else
@@ -4613,10 +4615,10 @@ static void got_files(const Msg *m, const char *path, const char *query)
         A.f[A.nf++] = f;
         WMAddListItem(A.files, f.name);
     }
-    snprintf(A.cwd, sizeof A.cwd, "%s", path);
-    snprintf(A.search, sizeof A.search, "%s", query ? query : "");
+    copy_str(A.cwd, sizeof A.cwd, path);
+    copy_str(A.search, sizeof A.search, query ? query : "");
     text_clean(note, 0);
-    snprintf(A.note, sizeof A.note, "%s", query ? "" : note);
+    copy_str(A.note, sizeof A.note, query ? "" : note);
     free(note);
     show_path();
     WMSetButtonEnabled(A.bup, A.cwd[0] != 0 || A.search[0]);
@@ -4632,7 +4634,7 @@ static void got_news(const Msg *m)
     Post *raw = NULL;
     int n = 0;
     while (msg_next(m, &pos, &id, &d, &l)) {
-        if (id != F_POST || l < 18)
+        if (id != F_POST || l < 18 || n >= 20000)
             continue;
         size_t al = rd16(d + 16);
         if (18 + al > l)
@@ -4688,7 +4690,7 @@ static void got_post(const Msg *m)
     msg_get_u64(m, F_TIME, &when);
     msg_get_u32(m, F_NEWS_ID, &A.shown_post);
     time_t t = (time_t)when;
-    strftime(date, sizeof date, "%A, %B %d %Y at %H:%M", localtime(&t));
+    fmt_time(date, sizeof date, "%A, %B %d %Y at %H:%M", t);
     snprintf(head, sizeof head, "\nFrom %s on %s", author, date);
     char *lines = malloc(strlen(body) + 4);
     sprintf(lines, "\n \n%s", body);
@@ -4711,7 +4713,7 @@ static void on_reply(const Msg *m, Pending *p)
         if (p->kind == K_DL) {                  /* shown on the transfer's own row instead */
             for (int i = 0; i < A.nx; i++)
                 if (A.x[i]->id == (int)p->n && A.x[i]->state == XF_WAIT) {
-                    snprintf(A.x[i]->err, sizeof A.x[i]->err, "%s", *t ? t : "refused by the server");
+                    copy_str(A.x[i]->err, sizeof A.x[i]->err, *t ? t : "refused by the server");
                     A.x[i]->state = XF_FAIL;
                 }
             pump_queue();
@@ -4757,7 +4759,7 @@ static void on_reply(const Msg *m, Pending *p)
                 continue;
             memcpy(x->token, tok, 16);
             memcpy(x->fp, conn_fingerprint(A.conn), 32);
-            snprintf(x->host, sizeof x->host, "%s", A.host);
+            copy_str(x->host, sizeof x->host, A.host);
             x->port = A.port;
             if (!x->upload)
                 msg_get_u64(m, F_SIZE, &x->size);
@@ -4825,8 +4827,8 @@ static void on_reply(const Msg *m, Pending *p)
         A.info.size = A.info.when = 0;
         msg_get_u64(m, F_SIZE, &A.info.size);
         msg_get_u64(m, F_TIME, &A.info.when);
-        snprintf(A.info.path, sizeof A.info.path, "%s", p->a);
-        snprintf(A.info.text, sizeof A.info.text, "%s", text);
+        copy_str(A.info.path, sizeof A.info.path, p->a);
+        copy_str(A.info.text, sizeof A.info.text, text);
         free(text);
         break;
     }
@@ -4947,7 +4949,7 @@ static void on_frame(const Msg *m, void *ud)
                 user_release(old);          /* their picture may have changed */
                 *old = u;
                 if (u.id == A.myid)
-                    snprintf(A.nick, sizeof A.nick, "%s", u.nick);
+                    copy_str(A.nick, sizeof A.nick, u.nick);
             } else {
                 A.u = realloc(A.u, sizeof(User) * (A.nu + 1));
                 A.u[A.nu++] = u;
@@ -5091,7 +5093,7 @@ static void on_frame(const Msg *m, void *ud)
                 snprintf(note, sizeof note, "The music stopped.");
             if (*title || r->music[0])
                 text_note(r->text, note);
-            snprintf(r->music, sizeof r->music, "%s", title);
+            copy_str(r->music, sizeof r->music, title);
             r->dj = *title ? uid : 0;
             room_title(r);
             music_fill();
@@ -5123,7 +5125,7 @@ static void on_frame(const Msg *m, void *ud)
         text_clean(topic, 0);
         text_clean(who, 0);
         if (r) {
-            snprintf(r->topic, sizeof r->topic, "%s", topic);
+            copy_str(r->topic, sizeof r->topic, topic);
             room_title(r);
             snprintf(note, sizeof note, *topic ? "%s set the topic: %s" : "%s cleared the topic", who, topic);
             text_note(r->text, note);
@@ -5160,7 +5162,7 @@ static void on_frame(const Msg *m, void *ud)
     case E_KICKED: {
         char *text = msg_dup_str(m, F_TEXT);
         A.dead = A.kicked = 1;
-        snprintf(A.dead_why, sizeof A.dead_why, "%s", *text ? text : "You were disconnected.");
+        copy_str(A.dead_why, sizeof A.dead_why, *text ? text : "You were disconnected.");
         free(text);
         break;
     }
@@ -5171,7 +5173,7 @@ static void reap(void)
 {
     if (A.dead && A.conn) {
         char why[200];
-        snprintf(why, sizeof why, "%s", A.dead_why);
+        copy_str(why, sizeof why, A.dead_why);
         A.dead = 0;
         if (A.kicked || !rc_lost()) {           /* thrown out, or not set to come back by itself */
             rc_forget();
@@ -5417,11 +5419,11 @@ static int do_connect(const char *host, int port, const char *login, const char 
     msg_get_u32(&m, F_USER_ID, &A.myid);
     msg_get_u32(&m, F_PERMS, &A.perms);
     msg_get_u32(&m, F_FLAGS, &flags);
-    snprintf(A.server, sizeof A.server, "%s", *name ? name : host);
+    copy_str(A.server, sizeof A.server, *name ? name : host);
     rc_remember(host, port, login, pass, nick);
-    snprintf(A.host, sizeof A.host, "%s", A.rc_host);
+    copy_str(A.host, sizeof A.host, A.rc_host);
     /* the server has the last word on the nickname (it keeps them unique) */
-    snprintf(A.nick, sizeof A.nick, "%s", *mynick ? mynick : *A.rc_nick ? A.rc_nick : (*A.rc_login ? A.rc_login : "guest"));
+    copy_str(A.nick, sizeof A.nick, *mynick ? mynick : *A.rc_nick ? A.rc_nick : (*A.rc_login ? A.rc_login : "guest"));
     free(mynick);
     A.port = port;
     A.conn = c;
@@ -6147,7 +6149,7 @@ int main(int argc, char **argv)
             host = argv[i];
     }
     if (host) {
-        snprintf(hostbuf, sizeof hostbuf, "%s", host);
+        copy_str(hostbuf, sizeof hostbuf, host);
         char *colon = strrchr(hostbuf, ':');
         if (colon && strchr(hostbuf, ':') == colon) {       /* host:port, not a bare IPv6 address */
             *colon = 0;
@@ -6177,6 +6179,9 @@ int main(int argc, char **argv)
     A.red = WMCreateRGBColor(A.scr, 0xb0b0, 0x2020, 0x2020, False);
     A.green = WMCreateRGBColor(A.scr, 0x2020, 0x8a8a, 0x4a4a, False);
     theme_load();
+    width_remember(A.cfont);
+    width_remember(A.cbold);
+    width_remember(A.csmall);
     ignore_load();
     ptt_load();
     XkbSetDetectableAutoRepeat(A.dpy, True, NULL);      /* a held talk key is one press, not a stream of them */
@@ -6237,8 +6242,8 @@ int main(int argc, char **argv)
     if (host && !*login) {
         /* connect once the window is on screen, so the text views lay out properly */
         static struct Auto au;
-        snprintf(au.host, sizeof au.host, "%s", host);
-        snprintf(au.nick, sizeof au.nick, "%s", nick);
+        copy_str(au.host, sizeof au.host, host);
+        copy_str(au.nick, sizeof au.nick, nick);
         au.port = port;
         WMAddTimerHandler(200, auto_connect, &au);
     } else {

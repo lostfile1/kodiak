@@ -150,7 +150,11 @@ Once you have one administrator, the rest is done from the client's
 
 Changes to what someone may do reach them at once, without a new login.
 
-**Keeping order.** Mute User in the Administer menu silences someone for as
+Giving someone a new password also removes their login keys, so a stolen
+account is really theirs again.
+
+**Keeping order.** Nobody but moderators can send more than 25 lines or
+pictures in five seconds. Mute User in the Administer menu silences someone for as
 many minutes as you like (they can still write to one person). Moderators
 may delete anyone's message; people may change and delete their own. Slow
 mode and blocked words are in Server Settings.
@@ -426,6 +430,12 @@ messages, the tracker, editing and deleting, mutes, room owners, the
 whiteboard, keys and sealed messages, UDP voice, the rules of the games, the
 browser client's page, backup and restore), then throws thousands of random and malformed
 requests at the server and checks that it is still answering.
+
+The clients can be tested too, against a server that lies:
+`tests/hostile.py` answers everything with nonsense, and
+`tests/clientfuzz.c` is the window client with something pressing its
+buttons at random. Both say at the top how they are used; run them in a
+throwaway X display and home folder.
 
 ## Not there yet
 

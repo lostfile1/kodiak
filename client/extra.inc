@@ -234,7 +234,7 @@ static void complete(WMTextField *in, Room *r)
             return;
         }
         snprintf(base, sizeof base, "%.*s", (int)(word - now), now);
-        snprintf(stem, sizeof stem, "%s", word);
+        copy_str(stem, sizeof stem, word);
         turn = 0;
     } else
         turn++;
@@ -667,7 +667,7 @@ static void manage_set(WMWidget *w, void *d)
     if (d) {
         char *pw = field(A.rmpass);
         msg_str(&rq, F_PASSWORD, pw);
-        snprintf(r->password, sizeof r->password, "%s", pw);     /* so that we get back in after a dropped connection */
+        copy_str(r->password, sizeof r->password, pw);     /* so that we get back in after a dropped connection */
         submit(K_SAY, *pw ? "People need the new password to join this room from now on." : "The room is open to everyone now.", NULL, 0);
         wfree(pw);
     } else {
@@ -796,7 +796,7 @@ static void got_keys(const Msg *m)
             time_t t = (time_t)rd64(d + 32);
             snprintf(name, sizeof name, "%.*s", (int)(l - 40 < 60 ? l - 40 : 60), (const char *)d + 40);
             text_clean(name, 0);
-            strftime(when, sizeof when, "%d %b %Y", localtime(&t));
+            fmt_time(when, sizeof when, "%d %b %Y", t);
             snprintf(line, sizeof line, "%s   (added %s)%s", *name ? name : "unnamed", when,
                      crypt_signkey() && !memcmp(crypt_signkey(), d, 32) ? "   this computer" : "");
             WMAddListItem(A.keylist, line);

@@ -268,6 +268,8 @@ struct Session {
     last_chat: HashMap<u32, Instant>,
     /// Whiteboard strokes sent in the current second.
     draws: (Instant, u32),
+    /// What they said in the last few seconds, to stop floods.
+    said: (Instant, u32),
     /// Their X25519 key for encrypted private messages, if their client has one.
     pubkey: Option<Vec<u8>>,
     udp: Option<udp::Peer>,
@@ -818,7 +820,7 @@ async fn session<S: Stream>(mut tls: S, addr: SocketAddr, binding: Option<[u8; 3
             let about = g.accounts.get(&login).map(|a| a.about.clone()).unwrap_or_default();
             let s = Session { login: login.clone(), ip: addr.ip(), nick: nick.clone(), icon, avatar: avatar.clone(), perms, tx: tx.clone(), kick: kick.clone(), last_sound: None,
                 away: false, about, agreed: !must_agree, since: now(), last_active: Instant::now(), last_typing: None, last_picture: None,
-                last_chat: HashMap::new(), draws: (Instant::now(), 0), pubkey, udp: None, voice_seq: 0 };
+                last_chat: HashMap::new(), draws: (Instant::now(), 0), said: (Instant::now(), 0), pubkey, udp: None, voice_seq: 0 };
             let ev = user_event(E_USER_JOIN, id, &s);
             State::broadcast(&g, &ev, None, 0);
             g.users.insert(id, s);
@@ -1361,9 +1363,8 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 return bad("Use a password of at least 8 characters.");
             }
             let hash = st.inner.lock().unwrap().accounts.get(login).map(|a| a.hash.clone()).unwrap_or_default();
-            if !verify_password(&hash, m.get_str(F_PASSWORD).unwrap_or("")) {
-                return Err((ERR_AUTH, "The current password is not right.".into()));
-            }
+            let right = verify_password(&hash, m.get_str(F_PASSWORD).unwrap_or(""));
+            moderation::password_try(&mut st.inner.lock().unwrap(), id, login, right, "The current password is not right.")?;
             let fresh = hash_password(new);
             let mut g = st.inner.lock().unwrap();
             if let Some(a) = g.accounts.get_mut(login) {
@@ -1509,6 +1510,11 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                     }
                     if let Some(h) = hash {
                         a.hash = h;
+                        if name != login {
+                            // Given a new password by someone else: whoever had the
+                            // old one must not keep a way in through a key.
+                            a.keys.clear();
+                        }
                     }
                     a.pending = false; // saving a waiting account approves it
                 }
@@ -2623,7 +2629,8 @@ fn user_command(dir: &Path, args: &[String]) -> Res<()> {
         (Some("passwd"), Some(n)) => {
             let a = accounts.get_mut(&n).ok_or("no such account")?;
             a.hash = hash_password(&read_password(&format!("New password for {n}: "))?);
-            println!("password changed for {n}");
+            a.keys.clear(); // see T_ACCT_SET
+            println!("password changed for {n}; its login keys were removed");
         }
         (Some("perms"), Some(n)) => {
             let a = accounts.get_mut(&n).ok_or("no such account")?;

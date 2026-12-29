@@ -464,7 +464,7 @@ static void game_show(Game *g)
     if (g->state == GS_OFFERED)
         snprintf(s, sizeof s, "Waiting for %.60s to accept.", g->nick);
     else if (g->state == GS_OVER)
-        snprintf(s, sizeof s, "%s", g->result);
+        copy_str(s, sizeof s, g->result);
     else if (g->kind == GAME_SHIPS && !g->placed)
         snprintf(s, sizeof s, "Shuffle your fleet until you like it, then press Ready.");
     else if (g->kind == GAME_SHIPS && !g->their_promise[0])
@@ -695,8 +695,8 @@ static Game *game_new(int kind, uint32_t uid, const char *nick, const char *id)
     Game *g = calloc(1, sizeof *g);
     g->kind = kind;
     g->uid = uid;
-    snprintf(g->nick, sizeof g->nick, "%s", nick);
-    snprintf(g->id, sizeof g->id, "%s", id);
+    copy_str(g->nick, sizeof g->nick, nick);
+    copy_str(g->id, sizeof g->id, id);
     g->sel = g->from = g->to = g->waiting = -1;
     chess_new(&g->ch);
     checkers_new(&g->ck);

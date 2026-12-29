@@ -54,7 +54,7 @@ static void say(const char *fmt, ...)
     char ts[32];
     time_t now = time(NULL);
     va_list ap;
-    strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", localtime(&now));
+    fmt_time(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", now);
     printf("%s  ", ts);
     va_start(ap, fmt);
     vprintf(fmt, ap);

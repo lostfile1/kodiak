@@ -2,7 +2,7 @@
 PREFIX  ?= /usr/local
 CFLAGS  ?= -O2 -g
 CFLAGS  += -Wall -Wextra -std=gnu11 $(shell pkg-config --cflags WINGs wmlib openssl)
-LIBS     = $(shell pkg-config --libs WINGs wmlib openssl) -lXext -lpthread -lm
+LIBS     = $(shell pkg-config --libs WINGs wmlib openssl) -lXext -lpthread -ldl -lm
 
 # Voice chat needs Opus and ALSA. Without them everything else still builds
 # and the Talk switch is greyed out.
@@ -23,7 +23,7 @@ endif
 
 all: kodiak kodiak-cli $(RADIO)
 
-kodiak: main.o knet.o voice.o crypt.o uvoice.o games.o
+kodiak: main.o knet.o voice.o crypt.o uvoice.o games.o textwidth.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
 # the terminal client needs neither X nor sound
@@ -36,6 +36,7 @@ kodiak-dj: dj.c knet.c voice.c knet.h voice.h
 
 main.o knet.o voice.o crypt.o uvoice.o: knet.h voice.h crypt.h uvoice.h
 main.o games.o: games.h
+main.o textwidth.o: textwidth.h
 main.o: comfort.inc social.inc extra.inc play.inc
 
 install: all
