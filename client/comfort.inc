@@ -724,6 +724,7 @@ static void rc_remember(const char *host, int port, const char *login, const cha
 static void rc_forget(void)
 {
     rc_cancel();
+    A.cancel = 1;                               /* if we are at it just now */
     A.rc_want = 0;
     A.rc_nrooms = 0;
     memset(A.rc_pass, 0, sizeof A.rc_pass);

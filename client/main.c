@@ -27,6 +27,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <dirent.h>
+#include <poll.h>
+#include <pthread.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include "knet.h"
@@ -36,7 +38,7 @@
 #include "games.h"
 #include "textwidth.h"
 
-#define KODIAK_VERSION "0.7.1"
+#define KODIAK_VERSION "0.7.2"
 #define PENDING_MAX 4096        /* requests that can be waiting for an answer at once */
 
 enum { TAB_CHAT, TAB_FILES, TAB_NEWS, TAB_XFERS };
@@ -295,6 +297,7 @@ static struct {
     WMButton *fkey, *pf_noise, *pf_echo;
     int rc_key;
     WMHandlerID udp_in;
+    int busy, cancel;           /* waiting for a server that is not A.conn; the user has had enough of that */
 
     char *alerts[16]; int nalerts, alerting;
     int unread_chat, unread_pm, news_flag;
@@ -380,6 +383,7 @@ static void manage_fill(void);
 static void show_board(Room *r);
 static void show_board_btn(WMWidget *w, void *d);
 static void board_left(uint32_t room);
+static void handle_event(XEvent *ev);
 static PM *find_pm(uint32_t uid);
 static void pm_say(PM *p, const char *text);
 static void pm_ask_key(PM *p);
@@ -2690,12 +2694,126 @@ static void show_rooms(WMWidget *w, void *d)
 
 /* ------------------------------------------------------------ tracker */
 
+/* A server may take half a minute to answer, or never do it. So connecting,
+ * and the first question and answer, happen in a thread, while the windows
+ * go on working: above all, they can be closed. */
+typedef struct {
+    char host[256], err[300];
+    int port, rc, done, left;           /* left: nobody waits for it any more, the thread cleans up */
+    Conn *c;
+    Buf b, store;
+    Msg m;
+} Job;
+static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void job_free(Job *j)
+{
+    if (j->b.d)
+        memset(j->b.d, 0, j->b.len);    /* there may be a password in it */
+    buf_free(&j->b);
+    buf_free(&j->store);
+    free(j);
+}
+
+static void *job_run(void *arg)
+{
+    Job *j = arg;
+    if (!j->c)
+        j->rc = (j->c = conn_open(j->host, j->port, j->err, sizeof j->err)) ? 0 : -1;
+    else
+        j->rc = conn_send(j->c, &j->b) || conn_read_frame(j->c, &j->store, &j->m) ? -1 : 0;
+    pthread_mutex_lock(&job_lock);
+    j->done = 1;
+    int left = j->left;
+    pthread_mutex_unlock(&job_lock);
+    if (left) {
+        conn_close(j->c);
+        job_free(j);
+    }
+    return NULL;
+}
+
+/* Wait for a job. 1: it is done, and still the caller's. 0: the user gave up
+ * on it, and it (its connection too) is not the caller's any more. */
+static int job_wait(Job *j)
+{
+    pthread_t t;
+    pthread_attr_t at;
+    int done = 0;
+    A.busy = 1;
+    A.cancel = 0;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &at, job_run, j))
+        job_run(j);                     /* no thread to be had: the old way, then */
+    pthread_attr_destroy(&at);
+    for (;;) {
+        while (!A.cancel && XPending(A.dpy)) {
+            XEvent ev;
+            XNextEvent(A.dpy, &ev);
+            handle_event(&ev);
+        }
+        pthread_mutex_lock(&job_lock);
+        done = j->done;
+        if (A.cancel && !done)
+            j->left = 1;
+        pthread_mutex_unlock(&job_lock);
+        if (done || A.cancel)
+            break;
+        struct pollfd p = { ConnectionNumber(A.dpy), POLLIN, 0 };
+        XFlush(A.dpy);
+        poll(&p, 1, 20);
+    }
+    if (done && A.cancel) {
+        conn_close(j->c);
+        job_free(j);
+        done = 0;
+    }
+    A.busy = 0;
+    return done;
+}
+
+/* conn_open() without standing still. NULL with an empty err: given up. */
+static Conn *patient_open(const char *host, int port, char *err, size_t n)
+{
+    Job *j = calloc(1, sizeof *j);
+    copy_str(j->host, sizeof j->host, host);
+    j->port = port;
+    err[0] = 0;
+    if (!job_wait(j))
+        return NULL;
+    Conn *c = j->c;
+    copy_str(err, n, j->err);
+    job_free(j);
+    return c;
+}
+
+/* Send one message and read the answer. 0 when that worked, -1 when not, 1
+ * when the user gave up: then the connection is gone already. */
+static int patient_ask(Conn *c, Buf *b, Buf *store, Msg *m)
+{
+    Job *j = calloc(1, sizeof *j);
+    j->c = c;
+    j->b = *b;
+    memset(b, 0, sizeof *b);
+    if (!job_wait(j))
+        return 1;
+    int rc = j->rc;
+    *store = j->store;
+    *m = j->m;
+    memset(&j->store, 0, sizeof j->store);
+    job_free(j);
+    return rc;
+}
+
 /* Connect, and make sure the user trusts who answered. */
 static Conn *open_trusted(const char *host, int port, WMWindow *owner)
 {
     char err[300];
     for (int attempt = 0; attempt < 2; attempt++) {
-        Conn *c = conn_open(host, port, err, sizeof err);
+        Conn *c = patient_open(host, port, err, sizeof err);
+        if (!c && !*err)
+            return NULL;
         if (!c) {
             WMRunAlertPanel(A.scr, owner, "Could not connect", err, "OK", NULL, NULL);
             return NULL;
@@ -2721,6 +2839,8 @@ static void tracker_timer(void *data)
 static void tracker_fetch(WMWidget *w, void *d)
 {
     (void)w; (void)d;
+    if (A.busy)
+        return;
     char *addr = field(A.taddr), host[256];
     int port = K_TRACKER_PORT;
     copy_str(host, sizeof host, addr);
@@ -2746,8 +2866,9 @@ static void tracker_fetch(WMWidget *w, void *d)
     Msg m;
     msg_begin(&b, T_TRK_LIST, 1);
     msg_end(&b);
-    int rc = conn_send(c, &b) || conn_read_frame(c, &store, &m);
-    buf_free(&b);
+    int rc = patient_ask(c, &b, &store, &m);
+    if (rc == 1)
+        return;
     A.nts = 0;
     WMClearList(A.tlist);
     if (rc || m.type != (T_TRK_LIST | T_OK)) {
@@ -2819,6 +2940,7 @@ static void tracker_close(WMWidget *w, void *d)
 {
     (void)w; (void)d;
     if (A.twin) {
+        A.cancel = 1;
         WMRemoveNotificationObserver(&A.taddr);
         WMDestroyWidget(A.twin);
         A.twin = NULL;
@@ -3548,6 +3670,8 @@ static void show_passwd(WMWidget *w, void *d)
 static void register_go(WMWidget *w, void *d)
 {
     (void)w; (void)d;
+    if (A.busy)
+        return;
     char *host = field(A.fhost), *port = field(A.fport), *login = field(A.flogin), *pass = field(A.fpass);
     int p = atoi(port);
     if (p <= 0 || p > 65535)
@@ -3565,7 +3689,10 @@ static void register_go(WMWidget *w, void *d)
             msg_str(&b, F_LOGIN, login);
             msg_str(&b, F_PASSWORD, pass);
             msg_end(&b);
-            if (conn_send(c, &b) || conn_read_frame(c, &store, &m))
+            int rc = patient_ask(c, &b, &store, &m);
+            if (rc == 1)
+                c = NULL;
+            else if (rc)
                 WMRunAlertPanel(A.scr, A.cwin, "Register", "The server did not answer.", "OK", NULL, NULL);
             else {
                 char *t = msg_dup_str(&m, F_TEXT);
@@ -3574,7 +3701,6 @@ static void register_go(WMWidget *w, void *d)
                                 *t ? t : "Done.", "OK", NULL, NULL);
                 free(t);
             }
-            buf_free(&b);
             buf_free(&store);
             conn_close(c);
         }
@@ -5356,13 +5482,19 @@ static int do_connect(const char *host, int port, const char *login, const char 
     WMWindow *owner = A.cwin ? A.cwin : A.win;
     char err[300];
     Conn *c;
+    if (A.busy)
+        return 0;
     disconnect(NULL);
     if (!quiet)
         rc_forget();
     WMSetLabelText(A.status, quiet ? "Reconnecting..." : "Connecting...");
     XFlush(A.dpy);
     if (quiet) {
-        c = conn_open(host, port, err, sizeof err);
+        c = patient_open(host, port, err, sizeof err);
+        if (!c && !*err) {
+            update_status();
+            return -1;
+        }
         if (c && !fp_known(host, port, conn_fingerprint(c))) {
             conn_close(c);
             alert("Kodiak did not reconnect to %s: the server's identity is not the one it had before. Connect by hand to look at it.", host);
@@ -5391,8 +5523,11 @@ static int do_connect(const char *host, int port, const char *login, const char 
     if (A.has_pic)
         msg_put(&b, F_AVATAR, A.pic, AVATAR_BYTES);
     msg_end(&b);
-    int rc = conn_send(c, &b) || conn_read_frame(c, &store, &m);
-    buf_free(&b);
+    int rc = patient_ask(c, &b, &store, &m);
+    if (rc == 1) {                              /* given up; the owner window may be gone */
+        update_status();
+        return quiet ? -1 : 0;
+    }
     if (rc || m.type != (T_LOGIN | T_OK)) {
         char *t = rc ? strdup("The server closed the connection.") : msg_dup_str(&m, F_TEXT);
         uint32_t code = 0;
@@ -5553,15 +5688,22 @@ static void connect_close(WMWidget *w, void *d)
 {
     (void)w; (void)d;
     if (A.cwin) {
+        A.cancel = 1;
         WMRemoveNotificationObserver(&A.fpass);
         WMDestroyWidget(A.cwin);
         A.cwin = NULL;
     }
 }
 
+static void connect_timer(void *data);
 static void connect_go(WMWidget *w, void *d)
 {
     (void)w; (void)d;
+    if (A.busy) {                               /* still trying another server, or the last one again: this one instead */
+        A.cancel = 1;
+        WMAddTimerHandler(50, connect_timer, NULL);
+        return;
+    }
     char *host = field(A.fhost), *port = field(A.fport), *login = field(A.flogin), *pass = field(A.fpass), *nick = field(A.fnick);
     int p = atoi(port);
     if (!*host) {
@@ -5702,14 +5844,32 @@ static void about(void)
                     "OK", NULL, NULL);
 }
 
+static void out_of_time(int sig)
+{
+    (void)sig;
+    _exit(0);
+}
+
+/* Closing the main window ends the program, at once: the windows go first,
+ * and whatever is still busy (a sound card that does not answer, a dead
+ * connection) gets two seconds and no more. */
 static void quit(void)
 {
-    music_stop();
-    voice_talk(0);
+    signal(SIGALRM, out_of_time);
+    alarm(2);
+    unlink(A.status_path);
+    XUnmapWindow(A.dpy, WMWidgetXID(A.win));
+    for (PM *p = A.pms; p; p = p->next)
+        XUnmapWindow(A.dpy, WMWidgetXID(p->win));
+    for (Room *r = A.rooms; r; r = r->next)
+        XUnmapWindow(A.dpy, WMWidgetXID(r->win));
+    XSync(A.dpy, False);
     rc_forget();
     disconnect(NULL);
-    unlink(A.status_path);
-    exit(0);
+    music_stop();
+    voice_talk(0);
+    fflush(NULL);
+    _exit(0);                                   /* exit() would take the sound library apart while it may still be playing */
 }
 
 static void broadcast(void)
@@ -6127,6 +6287,18 @@ static void usage(void)
          "With -l, the connect window opens so you can type the password.");
 }
 
+static void handle_event(XEvent *ev)
+{
+    if (ptt_event(ev))
+        return;
+    if (ev->type == KeyPress || ev->type == ButtonPress)
+        user_active();
+    if (key_event(ev))
+        return;
+    if (!A.wmapp || !WMProcessEvent(A.wmapp, ev))
+        WMHandleEvent(ev);
+}
+
 int main(int argc, char **argv)
 {
     const char *host = NULL, *login = "", *nick = NULL;
@@ -6263,13 +6435,6 @@ int main(int argc, char **argv)
     for (;;) {
         XEvent ev;
         WMNextEvent(A.dpy, &ev);
-        if (ptt_event(&ev))
-            continue;
-        if (ev.type == KeyPress || ev.type == ButtonPress)
-            user_active();
-        if (key_event(&ev))
-            continue;
-        if (!A.wmapp || !WMProcessEvent(A.wmapp, &ev))
-            WMHandleEvent(&ev);
+        handle_event(&ev);
     }
 }
