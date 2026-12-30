@@ -138,6 +138,9 @@ static char *pm_text(const Msg *m, const char *nick, const char **how)
         *how = known == 2 ? "KEY CHANGED, see /key" : "encrypted";
         if (!known)
             crypt_peer_trust(server_key(), nick, k);
+        char *file = strstr(t, "\nKF1 ");        /* the key to a file, of no use here */
+        if (file)
+            *file = 0;
     }
     return t;
 }
@@ -358,6 +361,16 @@ static void on_event(const Msg *m)
     case E_POLL:
         poll_out(m);
         break;
+    case E_GUESS: {
+        char *t = str(m, F_TEXT, 0), *word = str(m, F_BODY, 0);
+        stamp(0);
+        out("-- %s\n", t);
+        if (*word)
+            out("-- it is your turn, but there is nothing to draw on here\n");
+        free(t);
+        free(word);
+        break;
+    }
     case E_PICTURE: {
         char *nick = str(m, F_NICK, 0);
         stamp(0);
@@ -835,6 +848,48 @@ static void send_private(Buf *b, User *u, const char *text)
         out("-> %s (%s): %s\n", u->nick, n ? "encrypted" : "not encrypted", text);
 }
 
+/* A private message for an account, here or not: it waits on the server. */
+static void send_member(Buf *b, const char *login, const char *text)
+{
+    static const uint8_t none[32];
+    uint8_t key[32], sealed[4400];
+    char who[80];
+    size_t l, n = 0;
+    uint32_t t = next(b, T_MEMBER_KEY), late = 0;
+    msg_str(b, F_LOGIN, login);
+    if (!call(b, t))
+        return;
+    const uint8_t *k = msg_get(&reply, F_PUBKEY, &l);
+    if (k && l != 32)
+        k = NULL;
+    snprintf(who, sizeof who, "@%s", login);
+    int seen = crypt_peer_check(server_key(), who, k ? k : none);
+    if (seen == 2) {
+        out("! %s's key is not the one they had before. Compare it with them some other way; /trust %s goes on with it.\n", login, who);
+        return;
+    }
+    if (k && crypt_pubkey()) {
+        memcpy(key, k, 32);
+        if (!seen)
+            crypt_peer_trust(server_key(), who, k);
+        if (!(n = crypt_seal(key, text, strlen(text), sealed))) {
+            out("! Not sent: it could not be encrypted.\n");
+            return;
+        }
+    }
+    t = next(b, T_PM_SEND);
+    msg_str(b, F_LOGIN, login);
+    if (n) {
+        msg_put(b, F_SEALED, sealed, n);
+        msg_put(b, F_PUBKEY, key, 32);
+    } else
+        msg_str(b, F_TEXT, text);
+    if (!call(b, t))
+        return;
+    msg_get_u32(&reply, F_FLAGS, &late);
+    out("-> %s (%s%s): %s\n", login, n ? "encrypted" : "not encrypted", late & FL_LATE ? ", waits until they are back" : "", text);
+}
+
 static void add_key(Buf *b)
 {
     char box[70] = "terminal";
@@ -866,7 +921,9 @@ static void help(void)
         "  /ls   /cd FOLDER   /get FILE   /put LOCALFILE   /find TEXT\n"
         "  /news   /read N   /post SUBJECT | TEXT   /reply N | TEXT\n"
         "  /members                  everyone with an account\n"
-        "  /mail NAME TEXT           leave a message for someone who is away\n"
+        "  /mail ACCOUNT TEXT        a private message that waits if they are away\n"
+        "  /invite [PEOPLE [DAYS]]   a code that lets someone make an account\n"
+        "  /guess   /guess stop      draw and guess, in a room\n"
         "  /poll QUESTION | A | B    ask everyone here  /vote N   /endpoll\n"
         "  /away                     mark yourself away, or back\n"
         "  /passwd                   change your password\n"
@@ -967,15 +1024,18 @@ static void command(Buf *b, char *line)
         call(b, t);
     } else if ((!strcmp(line, "/key") || !strcmp(line, "/trust")) && *arg) {
         static const uint8_t none[32];
-        User *u = by_nick(arg);
+        User *u = *arg == '@' ? NULL : by_nick(arg);     /* @account: whether they are here or not */
         size_t l;
         char num[80];
-        if (!u)
+        if (!u && *arg != '@')
             return;
         char nick[100];
-        snprintf(nick, sizeof nick, "%s", u->nick);
-        t = next(b, T_USER_INFO);
-        msg_u32(b, F_USER_ID, u->id);
+        snprintf(nick, sizeof nick, "%s", u ? u->nick : arg);
+        t = next(b, u ? T_USER_INFO : T_MEMBER_KEY);
+        if (u)
+            msg_u32(b, F_USER_ID, u->id);
+        else
+            msg_str(b, F_LOGIN, arg + 1);
         if (!call(b, t))
             return;
         const uint8_t *k = msg_get(&reply, F_PUBKEY, &l);
@@ -1130,11 +1190,28 @@ static void command(Buf *b, char *line)
             return;
         }
         *text++ = 0;
-        t = next(b, T_MAIL_SEND);
-        msg_str(b, F_LOGIN, arg);
-        msg_str(b, F_TEXT, text);
-        if (call(b, t))
-            out("-- left for %s\n", arg);
+        send_member(b, arg, text);
+    } else if (!strcmp(line, "/invite")) {
+        int uses = 1, days = 7;
+        sscanf(arg, "%d %d", &uses, &days);
+        t = next(b, T_INVITE_ADD);
+        msg_u32(b, F_COUNT, (uint32_t)(uses < 1 ? 1 : uses));
+        msg_u64(b, F_TIME, (uint64_t)(days < 1 ? 1 : days));
+        if (call(b, t)) {
+            char *code = str(&reply, F_INVITE, 0);
+            uint32_t web = 0;
+            msg_get_u32(&reply, F_PORT, &web);
+            out("-- invite code: %s\n", code);
+            if (web)
+                out("   or in a browser: https://%s:%u/#invite=%s\n", host, web, code);
+            free(code);
+        }
+    } else if (!strcmp(line, "/guess")) {
+        t = next(b, T_GUESS);
+        msg_u32(b, F_ROOM_ID, room);
+        if (!strcmp(arg, "stop"))
+            msg_u8(b, F_KIND, 0);
+        call(b, t);
     } else if (!strcmp(line, "/passwd")) {
         char old[200], new1[200];
         char *p = getpass("Current password: ");
