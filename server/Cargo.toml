@@ -1,6 +1,6 @@
 [package]
 name = "kodiakd"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2021"
 description = "Kodiak server: chat, files and news over an encrypted protocol"
 license = "MIT"

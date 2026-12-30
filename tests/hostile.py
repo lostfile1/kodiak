@@ -19,12 +19,12 @@ uid = lambda: R.choice([0, 1, 1, 2, 2, 3, 4, 5, 0xffffffff])
 
 def text():
     return R.choice([b'', b'hi', b'Fuzz: hello :grin: https://example.org/a?b=1). :nope: :', b'%s%n%d%x' * 3, b'\xff\xfe\x80bad', b'\x1b[31mred\x07\r\n\t', b'x' * R.choice([98, 99, 100, 119, 255, 256, 1000]),
-                     '日本語 é ✓ 🎉 '.encode() * R.randint(1, 30), b'/../../etc/passwd', b'..', b'a/b', b'word ' * R.randint(1, 500), junk(R.randint(0, 60))] + [b"short", b"Someone", b"hello there"] * 3)
+                     '日本語 é ✓ 🎉 '.encode() * R.randint(1, 30), b'sent you a file\nKF1 ' + b'ab' * 16 + b' ' + b'cd' * 32 + b' ' + R.choice([b'5', b'99999999999999999999', b'0']) + b'\n' + R.choice([b'x.txt', b'../x', b'.x', b'']), b'/../../etc/passwd', b'..', b'a/b', b'word ' * R.randint(1, 500), junk(R.randint(0, 60))] + [b"short", b"Someone", b"hello there"] * 3)
 
 def game():
-    kind = R.choice(['chess', 'checkers', 'ships', 'poker'])
+    kind = R.choice(['chess', 'checkers', 'ships', 'poker', 'go', 'go', 'four'])
     verb = R.choice(['invite white', 'invite black', 'invite black', 'accept', 'accept', 'decline', 'resign', 'draw', 'move ' + R.choice(SQ) + R.choice(SQ), 'move ' + R.choice(SQ) + R.choice(SQ) + 'q', 'move e2', 'move', 'ready ' + 'ab' * 32,
-                     f'shot {R.randint(-5, 120)}', f'hit {R.randint(-2, 101)} {R.randint(-1, 5)}', 'reveal ' + '.' * 100 + ' ' + '0' * 32, 'reveal x y', 'shot 99999999999999'])
+                     f'shot {R.randint(-5, 120)}', f'hit {R.randint(-2, 101)} {R.randint(-1, 5)}', 'reveal ' + '.' * 100 + ' ' + '0' * 32, 'reveal x y', 'shot 99999999999999', f'put {R.randint(-2, 90)}', f'put {R.randint(0, 7)}', 'pass', 'pass', 'put x', 'invite black 13', 'invite white 9', 'invite black 9999'])
     return f"{kind} {R.choice(['g1', 'g2', 'g3', seen_id])} {verb}".encode()
 seen_id = 'g1'
 
@@ -43,7 +43,7 @@ def field(name):
              'F_POST': lambda: u32(R.randint(0, 9)) + u32(R.randint(0, 9)) + u64(5) + u16(R.choice([3, 0, 9000])) + text(), 'F_AVATAR': lambda: junk(16) * R.choice([256, 256, 255, 0]), 'F_ASSET': lambda: bytes([R.randint(0, 3)]) + u64(R.choice([5, 4096])) + R.choice([b'grin', b'join', text()[:40]]),
              'F_PUBKEY': lambda: junk(R.choice([32, 32, 31, 0])), 'F_SEALED': lambda: b'\x01' + junk(R.choice([0, 32, 112, 400])), 'F_KEY': lambda: junk(R.choice([32, 40, 60])) + text(), 'F_OPTION': lambda: u32(R.getrandbits(32)) + text()[:90],
              'F_TOKEN': lambda: junk(R.choice([8, 16, 16])), 'F_PORT': lambda: u16(R.choice([0, 9, 10700])), 'F_AUDIO': lambda: junk(R.choice([0, 1, 40, 200, 1300])), 'F_FLAGS': lambda: u32(R.randint(0, 3)), 'F_KIND': lambda: bytes([R.randint(0, 3)]),
-             'F_PERMS': lambda: u32(R.choice([0, 0x1fff, 0xffffffff])), 'F_SIZE': lambda: u64(R.choice([0, 5, 2**63])), 'F_OFFSET': lambda: u64(R.choice([0, 7])), 'F_EMOTE': lambda: bytes([R.randint(0, 2)]), 'F_STATUS': lambda: u32(uid()) + u32(R.randint(0, 3))}
+             'F_DROP': lambda: junk(R.choice([16, 16, 5])), 'F_INVITE': lambda: u32(R.randint(0, 9)) + u64(R.choice([5, 1766900000, 2**64 - 1])) + text()[:40] + R.choice([b'\n', b'\n', b'']) + text()[:100], 'F_AUTHOR': lambda: R.choice([b'someone', b'x', text()]), 'F_ACCOUNT': lambda: u32(R.randint(0, 3)) + R.choice([b'someone', b'x', text()[:60]]), 'F_PERMS': lambda: u32(R.choice([0, 0x1fff, 0xffffffff])), 'F_SIZE': lambda: u64(R.choice([0, 5, 2**63])), 'F_OFFSET': lambda: u64(R.choice([0, 7])), 'F_EMOTE': lambda: bytes([R.randint(0, 2)]), 'F_STATUS': lambda: u32(uid()) + u32(R.randint(0, 3))}
     d = kinds[name]() if name in kinds and R.random() < .93 else R.choice([text(), text(), junk(R.randint(0, 12)), u32(R.getrandbits(32))])
     return u16(F[name]) + u32(len(d)) + d
 
@@ -56,7 +56,7 @@ COMMON = ['F_USER_ID', 'F_ROOM_ID', 'F_TEXT', 'F_NICK', 'F_MSG_ID', 'F_FLAGS']
 def something(ty, txn):
     if ty == 0x11d and R.random() < .9: return frame(ty, txn, [field('F_USER_ID'), u16(F['F_NICK']) + u32(3) + b'Bob', u16(F['F_TEXT']) + u32(len(g := game())) + g])
     names = [n for n in COMMON if R.random() < .8] + R.choices(list(F), k=R.randint(0, 5))
-    many = R.choice(['F_USER', 'F_LINE', 'F_ENTRY', 'F_ROOM', 'F_POST', 'F_ASSET', 'F_STROKE', 'F_KEY', 'F_OPTION', 'F_USER_ID', 'F_DATA', 'F_PUBKEY', 'F_ACCOUNT' if 'F_ACCOUNT' in F else 'F_USER'])
+    many = R.choice(['F_USER', 'F_LINE', 'F_ENTRY', 'F_ROOM', 'F_POST', 'F_ASSET', 'F_STROKE', 'F_KEY', 'F_OPTION', 'F_USER_ID', 'F_DATA', 'F_PUBKEY', 'F_INVITE', 'F_ACCOUNT' if 'F_ACCOUNT' in F else 'F_USER'])
     extra = [many] * R.choice([0, 1, 3, 12])
     if many == 'F_LINE': extra = [x for _ in extra for x in ('F_LINE', 'F_MSG_ID', 'F_FLAGS', 'F_REPLY_TO', 'F_QUOTE')]
     return frame(ty, txn, [field(n) for n in names + extra], R.random() < .05)

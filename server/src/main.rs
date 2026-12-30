@@ -2787,6 +2787,7 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
         comments: load_json(&dir.join("comments.json")),
         assets: load_assets(&dir),
         invites: load_json(&dir.join("invites.json")),
+        drops: more::load_drops(&dir),
         ..Default::default()
     };
     more::load_rooms(&dir, &mut inner);

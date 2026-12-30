@@ -100,6 +100,19 @@ static int again(const char *pw)
     memset(key, 7, 32);
     CHECK(in(&w, "waiter", "waiter-pass-1", "Waiter", key), "someone with a message waiting logs in");
     CHECK(ev(&w, E_PM) && is(&w, F_TEXT, "across a restart") && u(&w, F_FLAGS) == FL_LATE, "it was kept through the restart");
+    uint8_t drop[16], ticket[16];
+    int got = 0;
+    if (ev(&w, E_PM)) {
+        char *t = msg_dup_str(&w.m, F_TEXT);
+        for (int i = 0; i < 16 && strlen(t) == 32; i++) { unsigned v = 0; sscanf(t + i * 2, "%2x", &v); drop[i] = (uint8_t)v; }
+        if (strlen(t) == 32 && rq(&w, T_DROP_GET, "b", F_DROP, drop, 16)) {
+            static uint8_t all[300000];
+            memcpy(ticket, msg_get(&w.m, F_TOKEN, NULL), 16);
+            got = xfer(ticket, all, sizeof all, 0) == sizeof all && all[1000] == (uint8_t)(1000 * 7 + 1000 / 251);
+        }
+        free(t);
+    }
+    CHECK(got, "and so was the file");
     CHECK(rq(&a, T_ROOM_SET, "44", F_ROOM_ID, r, F_FLAGS, 0) && rq(&a, T_ROOM_LEAVE, "4", F_ROOM_ID, r) && !room_named(&a, "Stays"), "a room that need not stay any more closes when empty");
     out(&a); out(&w);
     return 0;
@@ -237,6 +250,11 @@ int main(int argc, char **argv)
     CHECK(rq(&w, T_ROOM_LEAVE, "4", F_ROOM_ID, goes) && !room_named(&g, "Goes"), "the ordinary one closes");
     out(&w);
     CHECK(rq(&a, T_PM_SEND, "ss", F_LOGIN, "waiter", F_TEXT, "across a restart"), "a message to keep");
+    CHECK(rq(&a, T_DROP_PUT, "s8", F_LOGIN, "waiter", F_SIZE, (uint64_t)N), "and a file for someone away");
+    memcpy(ticket, msg_get(&a.m, F_TOKEN, NULL), 16);
+    char hexed[40] = "";
+    for (int i = 0; i < 16; i++) sprintf(hexed + i * 2, "%02x", msg_get(&a.m, F_DROP, NULL)[i]);
+    CHECK(xfer(ticket, data, N, 1) == N && rq(&a, T_PM_SEND, "ss", F_LOGIN, "waiter", F_TEXT, hexed), "which is sent");
 
     /* what a deleted account leaves behind */
     CHECK(rq(&a, T_INVITE_ADD, ""), "one more invite");

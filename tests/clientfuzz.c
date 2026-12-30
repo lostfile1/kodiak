@@ -30,7 +30,7 @@ static int left = 2000;
 static void drive(void *d)
 {
     (void)d;
-    int n = 0, k = rand() % 46;
+    int n = 0, k = rand() % 60;
     PM *p = NULL;
     Room *r = NULL;
     Game *g = NULL;
@@ -60,7 +60,7 @@ static void drive(void *d)
     case 4: if (r) show_manage(NULL, r); break;
     case 5: if (r && rand() % 4 == 0) room_close(NULL, r); break;
     case 6: case 7: pm_open((uint32_t)(1 + rand() % 5), "Someone", rand() & 1); break;
-    case 8: if (p) game_offer(p, rand() % 3); break;
+    case 8: if (p) game_offer(p, rand() % GAMES); break;
     case 9: case 10: if (p) game_answer(p, rand() & 1); break;
     case 11: if (p) pm_say(p, "hello :grin: there"); break;
     case 12: if (p) pm_trust(p); break;
@@ -94,6 +94,24 @@ static void drive(void *d)
     case 42: WMSetTextFieldText(A.input, ":gr"); complete(A.input, r); break;
     case 43: next_waiting(); break;
     case 44: if (rand() % 12 == 0) disconnect("clientfuzz"); break;
+    case 46: if (p) get_files(p); break;
+    case 47: if (p) send_file(p, "/etc/hostname"); break;
+    case 48: if (A.memwin && A.nmem) { WMSelectListItem(A.memlist, rand() % A.nmem); members_write(NULL, NULL); } break;
+    case 49: show_invites(); break;
+    case 50: if (IV.win && IV.n) { WMSelectListItem(IV.list, rand() % IV.n); invites_select(NULL, NULL); if (rand() & 1) invites_del(NULL, NULL); } break;
+    case 51: if (IV.win) invites_new(NULL, NULL); break;
+    case 52: show_soundboard(); break;
+    case 53: if (SB.win) { soundboard_play(NULL, (void *)(long)(rand() % (SB_COLS * SB_ROWS))); soundboard_more(NULL, NULL); } break;
+    case 54: show_details(); break;
+    case 55: show_sync(); if (!SY.n) {
+            SY.c = calloc(1, sizeof(Copy));
+            snprintf(SY.c->host, sizeof SY.c->host, "127.0.0.1"); SY.c->port = 10700;
+            snprintf(SY.c->local, sizeof SY.c->local, "%s/copy", getenv("HOME")); SY.n = 1;
+        } sync_start(); break;
+    case 56: show_notify(); break;
+    case 57: notify_set(r ? r->id : 0, rand() % 3); break;
+    case 58: if (BD.win) guess_tick(); if (g && g->kind == GAME_GO) game_b1(NULL, g); break;
+    case 59: invites_close(NULL, NULL); soundboard_close(NULL, NULL); details_close(NULL, NULL); sync_close(NULL, NULL); notify_close(NULL, NULL); if (rand() % 4 == 0) sync_stop(); break;
     case 45: rooms_close(NULL, NULL); accounts_close(NULL, NULL); members_close(NULL, NULL); bans_close(NULL, NULL); log_close(NULL, NULL); manage_close(NULL, NULL); board_close(NULL, NULL); break;
     }
 }

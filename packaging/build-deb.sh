@@ -89,6 +89,9 @@ chown kodiak:kodiak /var/lib/kodiakd
 chmod 750 /var/lib/kodiakd
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
+    if [ "$1" = configure ] && [ -n "$2" ]; then
+        if systemctl is-enabled --quiet kodiakd; then systemctl restart kodiakd || true; fi       # an update: go on with the new version
+    fi
 fi
 if [ "$1" = configure ] && [ -z "$2" ]; then
     echo
@@ -101,7 +104,7 @@ POST
 cat > "$P/DEBIAN/prerm" <<'PRE'
 #!/bin/sh
 set -e
-if [ -d /run/systemd/system ]; then
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     systemctl stop kodiakd 2>/dev/null || true
 fi
 PRE

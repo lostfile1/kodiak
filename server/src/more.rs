@@ -214,24 +214,38 @@ pub fn invite_command(dir: &Path, args: &[String]) -> Res<()> {
 
 /// A file on its way to one person. The sender's program encrypts it, so
 /// what lies here is of no use to anyone else, the server included.
-#[derive(Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Parcel {
     from: String,
     to: String,
     size: u64,
-    expires: Instant,
+    expires: u64,
+}
+
+/// Kept in a file, so that what is waiting is still there after a restart.
+fn save_drops(st: &State, g: &Inner) {
+    let all: HashMap<String, &Parcel> = g.drops.iter().map(|(k, d)| (hex(k), d)).collect();
+    st.save_json("drops.json", &all);
+}
+
+pub fn load_drops(dir: &Path) -> HashMap<[u8; 16], Parcel> {
+    let all: HashMap<String, Parcel> = load_json(&dir.join("drops.json"));
+    all.into_iter().filter_map(|(k, d)| Some((unhex(&k)?.try_into().ok()?, d))).collect()
 }
 
 fn drop_path(st: &State, d: &[u8; 16]) -> PathBuf {
     st.dir.join("drops").join(hex(d))
 }
 
-/// Files nobody fetched in two days go, and so do leftovers from an earlier
-/// run, which nobody has the key to any more as far as the server knows.
+/// Files nobody fetched in two days go, and so does anything unknown.
 pub fn sweep_drops(st: &State) {
     let keep: std::collections::HashSet<String> = {
         let mut g = st.inner.lock().unwrap();
-        g.drops.retain(|_, d| d.expires > Instant::now());
+        let n = g.drops.len();
+        g.drops.retain(|_, d| d.expires > now());
+        if g.drops.len() != n {
+            save_drops(st, &g);
+        }
         g.drops.keys().map(|k| hex(k)).collect()
     };
     let Ok(rd) = std::fs::read_dir(st.dir.join("drops")) else { return };
@@ -523,14 +537,15 @@ fn answer(st: &Arc<State>, id: u32, perms: u32, login: &str, m: &Msg) -> Reply {
                         None => return Err((ERR_NOT_FOUND, "That person is not here.".into())),
                     },
                 };
-                g.drops.retain(|_, d| d.expires > Instant::now());
+                g.drops.retain(|_, d| d.expires > now());
                 let from = st.person(login, id);
                 let mine: u64 = g.drops.values().filter(|d| d.from == from).map(|d| d.size).sum();
                 let all: u64 = g.drops.values().map(|d| d.size).sum();
                 if mine.saturating_add(size) > limit.saturating_mul(3) || all.saturating_add(size) > limit.saturating_mul(20) {
                     return Err((ERR_FULL, "Too many files are waiting to be fetched already. Try again later.".into()));
                 }
-                g.drops.insert(drop_id, Parcel { from, to, size, expires: Instant::now() + Duration::from_secs(2 * 86400) });
+                g.drops.insert(drop_id, Parcel { from, to, size, expires: now() + 2 * 86400 });
+                save_drops(st, &g);
             }
             let dir = st.dir.join("drops");
             std::fs::create_dir_all(&dir).map_err(|_| (ERR_INTERNAL, "The server could not make room for it.".to_string()))?;
@@ -542,14 +557,17 @@ fn answer(st: &Arc<State>, id: u32, perms: u32, login: &str, m: &Msg) -> Reply {
             let gone = || (ERR_NOT_FOUND, "That file is no longer on the server.".to_string());
             let drop_id: [u8; 16] = m.get(F_DROP).and_then(|b| b.try_into().ok()).ok_or_else(gone)?;
             let me = st.person(login, id);
-            let d = st.inner.lock().unwrap().drops.get(&drop_id).filter(|d| d.to == me && d.expires > Instant::now()).cloned().ok_or_else(gone)?;
+            let d = st.inner.lock().unwrap().drops.get(&drop_id).filter(|d| d.to == me && d.expires > now()).cloned().ok_or_else(gone)?;
             let path = drop_path(st, &drop_id);
             if !path.is_file() {
                 return Err(gone());
             }
             if m.get_u32(F_FLAGS) == Some(1) {
                 // it has arrived; there is no reason to keep it
-                st.inner.lock().unwrap().drops.remove(&drop_id);
+                let mut g = st.inner.lock().unwrap();
+                g.drops.remove(&drop_id);
+                save_drops(st, &g);
+                drop(g);
                 let _ = std::fs::remove_file(path);
                 return Ok(ok);
             }

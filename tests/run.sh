@@ -108,9 +108,9 @@ KTEST_PASSWORD="$PW" ./tests/ktest8 127.0.0.1 10790 again || STATUS=1
 kill "$SRV"; wait "$SRV" 2>/dev/null || true; SRV=""
 "$KODIAKD" --data "$SCRATCH/srv" backup "$SCRATCH/b.tar.gz" --with-files >/dev/null && [ "$(stat -c %a "$SCRATCH/b.tar.gz")" = 600 ]
 check $? "backup, readable only by its owner"
-"$KODIAKD" --data "$SCRATCH/two" restore "$SCRATCH/b.tar.gz" >/dev/null && diff -r -x backups -x drops "$SCRATCH/srv" "$SCRATCH/two" >/dev/null
+"$KODIAKD" --data "$SCRATCH/two" restore "$SCRATCH/b.tar.gz" >/dev/null && diff -r -x backups -x drops -x drops.json "$SCRATCH/srv" "$SCRATCH/two" >/dev/null
 check $? "restored into an empty place it is the same server"
 head -c 3000 "$SCRATCH/b.tar.gz" > "$SCRATCH/bad.tar.gz"
-if "$KODIAKD" --data "$SCRATCH/two" restore "$SCRATCH/bad.tar.gz" >/dev/null 2>&1; then false; else diff -r -x backups -x drops "$SCRATCH/srv" "$SCRATCH/two" >/dev/null; fi
+if "$KODIAKD" --data "$SCRATCH/two" restore "$SCRATCH/bad.tar.gz" >/dev/null 2>&1; then false; else diff -r -x backups -x drops -x drops.json "$SCRATCH/srv" "$SCRATCH/two" >/dev/null; fi
 check $? "a damaged backup is refused and changes nothing"
 exit $STATUS

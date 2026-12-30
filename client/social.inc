@@ -1203,7 +1203,7 @@ static WMArray *drop_required(WMView *self, WMDragOperationType request, WMArray
  * chat view or its typing line shows a picture there. */
 static void drop_perform(WMView *self, WMArray *datas, WMArray *ops, WMPoint *where)
 {
-    (void)ops;
+    (void)ops; (void)where;
     WMData *data = WMGetArrayItemCount(datas) ? WMGetFromArray(datas, 0) : NULL;
     if (!data || !A.conn)
         return;
@@ -1220,8 +1220,12 @@ static void drop_perform(WMView *self, WMArray *datas, WMArray *ops, WMPoint *wh
     int sent = 0;
     User *on = NULL;
     if (self == WMWidgetView(A.users)) {        /* on someone's name: straight to them */
-        int row = WMGetListPosition(A.users) + where->y / (int)WMGetListItemHeight(A.users);
-        if (where->y >= 0 && row >= 0 && row < A.nu)
+        Window r, c;                            /* asked of X: the point WINGs passes on is not relative to the list */
+        int rx, ry, x, y = -1;
+        unsigned mask;
+        XQueryPointer(A.dpy, WMWidgetXID(A.users), &r, &c, &rx, &ry, &x, &y, &mask);
+        int row = WMGetListPosition(A.users) + y / (int)WMGetListItemHeight(A.users);
+        if (y >= 0 && row >= 0 && row < A.nu)
             on = &A.u[row];
         if (!on)
             return;

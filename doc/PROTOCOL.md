@@ -39,10 +39,10 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 | 0x03 | USER_LIST | | USER (repeated) |
 | 0x04 | SET_AVATAR | AVATAR (empty to remove) | |
 | 0x05 | AVATAR_GET | USER_ID | USER_ID, AVATAR |
-| 0x06 | REGISTER | LOGIN, PASSWORD | TEXT (first frame on a connection, instead of LOGIN) |
+| 0x06 | REGISTER | LOGIN, PASSWORD, INVITE (optional) | TEXT (first frame on a connection, instead of LOGIN) |
 | 0x07 | PASSWD | PASSWORD (current), NEW_PASSWORD | |
 | 0x10 | CHAT_SEND | TEXT, EMOTE, ROOM_ID (absent or 0 = main chat), NAME (optional: one of the server's sounds to play with it), REPLY_TO (optional) | MSG_ID |
-| 0x11 | PM_SEND | USER_ID, and TEXT or SEALED | |
+| 0x11 | PM_SEND | USER_ID or LOGIN (an account, here or not), and TEXT or SEALED; KIND = 1 when it announces a file; with LOGIN and SEALED also PUBKEY (the key it was sealed for) | FLAGS = 1 when it has to wait |
 | 0x12 | ROOM_LIST | | ROOM (repeated) |
 | 0x13 | ROOM_CREATE | NAME, PASSWORD (optional: makes it private) | ROOM_ID |
 | 0x14 | ROOM_JOIN | ROOM_ID, PASSWORD (private rooms) | ROOM_ID, NAME, TEXT (topic), USER_ID (repeated: the members), SUBJECT and PARENT_ID (title and player, when music is playing), COUNT (strokes, when the whiteboard is not empty); a ROOM_INFO event follows |
@@ -93,11 +93,11 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 | 0x98 | CONFIG_GET | | SETTING (repeated) |
 | 0x99 | CONFIG_SET | NAME, TEXT | |
 | 0x9A | SET_STATUS | FLAGS (1 = away) and/or TEXT (a line about yourself) | |
-| 0x9B | USER_INFO | USER_ID | USER_ID, NICK, TEXT, TIME (connected since), COUNT (seconds since they last wrote), FLAGS, KIND (0 guest, 1 account), PUBKEY if they have one; LOGIN and HOST for moderators |
+| 0x9B | USER_INFO | USER_ID | USER_ID, NICK, TEXT, TIME (connected since), COUNT (seconds since they last wrote), FLAGS, KIND (0 guest, 1 account), PUBKEY if they have one; AUTHOR (their account) for members; LOGIN and HOST for moderators |
 | 0xA0 | CHAT_EDIT | ROOM_ID (0 = main chat), MSG_ID, TEXT | |
 | 0xA1 | CHAT_DELETE | ROOM_ID, MSG_ID | |
 | 0xA2 | MUTE | USER_ID, COUNT (minutes; 0 = may speak again), ROOM_ID (absent = the whole server) | |
-| 0xA3 | ROOM_SET | ROOM_ID, and PASSWORD (empty = open) and/or COUNT (slow mode, seconds) | |
+| 0xA3 | ROOM_SET | ROOM_ID, and PASSWORD (empty = open) and/or COUNT (slow mode, seconds) and/or FLAGS (1 = the room stays when empty) | |
 | 0xA4 | ROOM_KICK | ROOM_ID, USER_ID | |
 | 0xA5 | ROOM_OWNER | ROOM_ID, USER_ID | |
 | 0xA6 | DRAW | ROOM_ID, STROKE | |
@@ -108,6 +108,13 @@ Unknown fields must be ignored. The server rejects inbound frames over 256 KiB.
 | 0xAB | KEY_ADD | SIGN_KEY, NAME, PASSWORD | |
 | 0xAC | KEY_DEL | SIGN_KEY | |
 | 0xAD | UDP_OPEN | | TOKEN (8 bytes: the id), DATA (32 bytes: the key), PORT |
+| 0xB0 | MEMBER_KEY | LOGIN | AUTHOR (the account), PUBKEY if known, and USER_ID and NICK while they are here |
+| 0xB1 | INVITE_ADD | COUNT (accounts, 1 to 100), TIME (days, 1 to 365) | INVITE (the code), PORT (u32, the browser client's; 0 = none) |
+| 0xB2 | INVITE_LIST | | INVITE (repeated), PORT |
+| 0xB3 | INVITE_DEL | INVITE (the code) | |
+| 0xB4 | DROP_PUT | USER_ID or LOGIN, SIZE | TOKEN, OFFSET, DROP |
+| 0xB5 | DROP_GET | DROP, OFFSET; or DROP and FLAGS = 1 (it has arrived, forget it) | TOKEN, SIZE, OFFSET |
+| 0xB6 | GUESS | ROOM_ID, KIND = 0 to stop (absent = start) | |
 
 LOGIN must be the first frame on a connection. An empty LOGIN (or "guest")
 joins as a guest if the server allows it.
@@ -117,7 +124,7 @@ joins as a guest if the server allows it.
 | Type | Name | Fields |
 |---|---|---|
 | 0x101 | CHAT | USER_ID, NICK, TEXT, EMOTE, TIME, ROOM_ID (room chat only), NAME (a sound to play, when the sender asked for one), MSG_ID, REPLY_TO and QUOTE (an answer, and what it answers) |
-| 0x102 | PM | USER_ID, NICK, TIME, and TEXT or SEALED; PUBKEY (the sender's) |
+| 0x102 | PM | USER_ID (0 = they are not here now), NICK, TIME, and TEXT or SEALED; PUBKEY (the sender's); AUTHOR (the sender's account, between members); FLAGS = 1 (it waited on the server); KIND = 1 (it announces a file) |
 | 0x103 | USER_JOIN | USER |
 | 0x104 | USER_LEAVE | USER_ID |
 | 0x105 | USER_CHANGE | USER |
@@ -141,12 +148,13 @@ joins as a guest if the server allows it.
 | 0x117 | CHAT_EDIT | ROOM_ID, MSG_ID, TEXT |
 | 0x118 | CHAT_DELETE | ROOM_ID, MSG_ID |
 | 0x119 | PERMS | PERMS (what you may do has changed) |
-| 0x11A | ROOM_INFO | ROOM_ID, USER_ID (who runs it; 0 = nobody who is here), COUNT (slow mode, seconds) |
+| 0x11A | ROOM_INFO | ROOM_ID, USER_ID (who runs it; 0 = nobody who is here), COUNT (slow mode, seconds), FLAGS (1 = stays when empty) |
 | 0x11B | DRAW | ROOM_ID, USER_ID, STROKE |
-| 0x11C | DRAW_CLEAR | ROOM_ID, USER_ID |
+| 0x11C | DRAW_CLEAR | ROOM_ID, USER_ID, FLAGS = 1 (a turn of the drawing game begins or ends) |
 | 0x11D | GAME | USER_ID, NICK, TEXT |
 | 0x11E | ROOM_KICKED | ROOM_ID, TEXT (you were put out) |
 | 0x11F | MUTED | ROOM_ID (0 = the whole server), USER_ID, COUNT, TEXT (a line to show) |
+| 0x120 | GUESS | ROOM_ID, KIND (1 a turn begins, 2 someone got it, 3 the game is over, 4 the turn is over), USER_ID (who draws), COUNT (seconds left), TEXT (a line to show), BODY (the word, to whoever draws) |
 
 ## Fields
 
@@ -206,6 +214,8 @@ joins as a guest if the server allows it.
 | 52 | SEALED | see "Sealed private messages" |
 | 53 | STROKE | u8 colour (0 to 7), u8 width (1 to 20), then u16 x, u16 y for each point (at most 512) |
 | 54 | KEY | 32 bytes SIGN_KEY, u64 time added, name |
+| 55 | DROP | 16 bytes: a file waiting for one person |
+| 56 | INVITE | a code; in INVITE_LIST: u32 accounts left, u64 good until, code, newline, who made it |
 
 Error codes: 1 bad request, 2 authentication, 3 denied, 4 not found,
 5 already exists, 6 full, 7 internal.
@@ -317,6 +327,12 @@ has been there longest. Moderators cannot be muted or put out. MUTE without
 a ROOM_ID needs the kick permission. Slow mode does not hold back
 moderators or whoever runs the room.
 
+ROOM_SET with FLAGS = 1 makes a room permanent: it stays when its last
+member leaves and is saved with its topic, password, history (50 lines) and
+whiteboard. Only an account can run one, five at most, a hundred on a
+server. ROOM_IDs change when the server restarts; names do not. FLAGS = 0
+undoes it, and moderators may send that without being in the room.
+
 ## The whiteboard
 
 Each room has a sheet of 640 by 400. A stroke is sent when it is finished,
@@ -324,11 +340,22 @@ or in pieces while it grows, each piece beginning with the last point of the
 one before. The server keeps the newest strokes (up to a limit) until the
 room closes, and does not send a stroke back to whoever drew it.
 
+## Drawing and guessing
+
+GUESS starts a game in a room with at least two people and an empty
+whiteboard: up to twelve members draw in turn, 80 seconds each. The server
+picks the word and tells it to whoever draws. While a turn lasts only they
+may DRAW or DRAW_CLEAR, and a CHAT_SEND by anyone else that contains the
+word (as a word) is answered with OK but not passed on: it counts, for 10
+points and one more for every four seconds left; whoever draws gets 8 each
+time. Lines that would give the word away are refused. Whoever runs the room
+can stop the game.
+
 ## Games
 
 GAME passes a line of text to one person; the server does not read it. The
-clients use `KIND ID VERB ...` with KIND `chess`, `checkers` or `ships` and
-an ID made up by whoever invites:
+clients use `KIND ID VERB ...` with KIND `chess`, `checkers`, `ships`,
+`go` or `four` and an ID made up by whoever invites:
 
 * `invite white` or `invite black` (the side offered), `accept`, `decline`,
   `resign`, `draw` (an offer; it stands when both have sent it)
@@ -338,6 +365,11 @@ an ID made up by whoever invites:
   and BOARD 100 characters, `.` or a ship's letter `a` to `e`
 * `shot N` (0 to 99), answered by `hit N R` with R 1 miss, 2 hit, 3 sunk; the
   turn passes after every shot. Whoever got `invite black` shoots second.
+* `go`: `invite SIDE SIZE` with SIZE 9 or 13; `put N` (points from the top
+  left, row by row, from 0) or `pass`; black begins. A position may not come
+  back. After two passes both count stones and surrounded points; White has
+  6.5 more.
+* `four`: `put C` drops a disc in column 0 to 6; black begins
 * `reveal BOARD SALT` when a game of ships ends, to check it against HASH
 
 A move that the rules do not allow ends the game.
@@ -370,6 +402,29 @@ the sender's key with the receiver's key, and the three public keys: only
 the receiver can open it, and they know it came from the sender. Receivers
 refuse a one-time key they have seen before. Clients remember people's keys
 and warn when one changes; `client/crypt.c` is the reference.
+
+### Messages that wait
+
+PM_SEND with a LOGIN reaches the account's sessions that can read it (for a
+SEALED one, those whose PUBKEY is the one given) or is kept until there is
+one: 50 messages for each account, a sealed one for 90 days. The server
+remembers the PUBKEY each account last logged in with; MEMBER_KEY tells it.
+MAIL_SEND, from before 0.8, still works and is never sealed.
+
+### Files for one person
+
+The sender encrypts the file and hands it over with DROP_PUT and an ordinary
+transfer. It is a row of pieces of 65536 bytes (the last may be shorter),
+each ChaCha20-Poly1305 with its 16 byte tag after it, under one random key;
+the nonce is `u8 1 for the last piece, else 0 | 3 zero bytes | u64 number of
+the piece`. Then a SEALED message with KIND = 1 tells the receiver:
+
+    a line for people to read
+    KF1 DROP-in-hex KEY-in-hex SIZE-of-the-file
+    NAME
+
+Only the account or connection it was sent to can fetch it. The server
+forgets it after two days or after DROP_GET with FLAGS = 1.
 
 ## Pictures in chat
 
@@ -409,7 +464,8 @@ When the server's `registration` setting allows it, a client may open a
 connection and send REGISTER instead of LOGIN. With "open" the account can
 log in at once; with "approval" it is marked as waiting, shows up that way
 in ACCT_LIST, and becomes usable when an administrator saves it with
-ACCT_SET. An address may create three accounts an hour.
+ACCT_SET. An address may create three accounts an hour. With a valid INVITE
+the account is ready at once, whatever the setting says.
 
 ## Profile pictures
 

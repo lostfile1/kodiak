@@ -411,6 +411,17 @@ static void pm_ask_key(PM *p)
     submit(K_PMKEY, NULL, NULL, p->uid);
 }
 
+/* A file dropped on their name before we knew their key. */
+static void held_file_go(PM *p)
+{
+    char *f = p->held_file;
+    if (!f || p->crypt == PC_ASK || p->crypt == PC_CHANGED)
+        return;
+    p->held_file = NULL;
+    send_file(p, f);                            /* says why, when it cannot */
+    free(f);
+}
+
 /* Settle how a conversation stands, from the key the server says someone
  * has (NULL for none). Someone with an account whose key was seen before
  * must still have it: a server that handed out its own key instead could
@@ -431,12 +442,7 @@ static void pm_set_key(PM *p, const uint8_t *key, int member)
         p->crypt = key && crypt_pubkey() ? PC_ON : PC_OFF;
     if (p->crypt == PC_ON && !seen && member)
         pm_remember(p, key);
-    if (p->crypt == PC_ON && p->held_file) {
-        char *f = p->held_file;
-        p->held_file = NULL;
-        send_file(p, f);
-        free(f);
-    }
+    held_file_go(p);
     if (p->crypt == was)
         return;
     if (p->crypt == PC_CHANGED)
@@ -480,6 +486,7 @@ static void pm_trust(PM *p)
     p->crypt = p->haskey && crypt_pubkey() ? PC_ON : PC_OFF;
     text_note(p->text, p->crypt == PC_ON ? "Trusted. Messages are encrypted with their new key." : "Going on without encryption.");
     pm_title(p);
+    held_file_go(p);
 }
 
 /* Send a line to someone, encrypted when that is possible. */

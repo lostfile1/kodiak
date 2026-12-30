@@ -1,0 +1,87 @@
+# Builds everything, runs all the tests and makes the Debian packages, for
+# every push and pull request. The packages are under "Artifacts" on the page
+# of each run (Actions tab). Pushing a tag like v0.8.0 also puts them on the
+# Releases page.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config curl \
+            libwings-dev libwmaker-dev libx11-dev libxext-dev libssl-dev \
+            libopus-dev libasound2-dev libspeexdsp-dev
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            server/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('server/Cargo.lock') }}
+
+      - name: Build
+        run: make
+
+      - name: Check the server's code
+        run: |
+          cd server
+          cargo clippy --release --locked -- -D warnings
+          cargo test --release --locked
+
+      - name: Check the browser client
+        run: node --check server/web/app.js
+
+      - name: Test
+        run: make test
+
+      - name: Packages
+        run: make deb
+
+      - name: Do they install?
+        run: |
+          sudo apt-get install -y ./packaging/out/*.deb
+          kodiak-cli -h
+          kodiakd --data /tmp/installed init
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kodiak-packages
+          path: packaging/out/*.deb
+          if-no-files-found: error
+
+  # Only for a version tag: the same packages, on the Releases page.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: kodiak-packages
+          path: out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/*.deb --repo "$GITHUB_REPOSITORY" --title "Kodiak ${GITHUB_REF_NAME#v}" --generate-notes
