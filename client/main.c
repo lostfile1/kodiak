@@ -111,6 +111,7 @@ typedef struct PM {
     char login[64], server[300];/* their account, if they have one, and where: it stays the same when they come back */
     int told_away;
     uint64_t late_at;
+    int leaving;                /* one of their connections ended; is there another? */
     struct Offer *offers; int noffers;      /* files waiting to be fetched */
     char *held_file;            /* to be sent once their key is here */
     char nick[100];

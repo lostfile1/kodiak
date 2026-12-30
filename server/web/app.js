@@ -6,11 +6,12 @@
 const T = { LOGIN: 1, USERS: 3, AVATAR: 5, CHAT: 0x10, PM: 0x11, ROOMS: 0x12, MKROOM: 0x13, JOIN: 0x14, LEAVE: 0x15, HISTORY: 0x17, MAIL: 0x18, TOPIC: 0x1a,
   LS: 0x20, GET: 0x21, PUT: 0x22, MKDIR: 0x23, FIND: 0x25, NEWS: 0x30, READ: 0x31, POST: 0x32, PING: 0x7f, ASSETS: 0x80, ASSET: 0x81, TYPING: 0x90,
   POLL: 0x91, VOTE: 0x92, ENDPOLL: 0x93, GETPOLL: 0x94, PICTURE: 0x95, BANNER: 0x96, AGREE: 0x97, INFO: 0x9b, EDIT: 0xa0, DELETE: 0xa1,
-  DRAW: 0xa6, DRAWN: 0xa7, WIPE: 0xa8, GAME: 0xa9, OK: 0x8000, ERROR: 0xffff };
+  DRAW: 0xa6, DRAWN: 0xa7, WIPE: 0xa8, GAME: 0xa9, REGISTER: 6, MEMBERS: 0x19, KICK: 0x40, ANNOUNCE: 0x41, BAN: 0x42, BANS: 0x43, UNBAN: 0x44, LOG: 0x45,
+  ACCTS: 0x70, SETACCT: 0x71, DELACCT: 0x72, CONFIG: 0x98, SETCONFIG: 0x99, ROOMSET: 0xa3, MEMBER: 0xb0, INVITE: 0xb1, INVITES: 0xb2, UNINVITE: 0xb3, GUESS: 0xb6, OK: 0x8000, ERROR: 0xffff };
 const F = { TEXT: 1, LOGIN: 2, PASSWORD: 3, NICK: 4, ICON: 5, USER_ID: 6, PERMS: 7, SERVER: 8, MOTD: 9, USER: 10, PATH: 11, OFFSET: 12, SIZE: 13, TOKEN: 14,
   ENTRY: 15, NEWS_ID: 16, PARENT: 17, SUBJECT: 18, BODY: 19, POST: 20, EMOTE: 21, CODE: 22, VERSION: 23, TIME: 24, AUTHOR: 25, ROOM_ID: 26, ROOM: 27,
-  NAME: 28, COUNT: 30, AVATAR: 34, LINE: 37, KIND: 39, DATA: 40, ASSET: 41, FLAGS: 42, OPTION: 43, STATUS: 45, MSG_ID: 46, REPLY_TO: 47, QUOTE: 48, SEALED: 52, STROKE: 53 };
-const P = { PM: 2, UPLOAD: 8, MKDIR: 16, POST: 128, KICK: 512, ROOMS: 2048 };
+  NAME: 28, COUNT: 30, AVATAR: 34, LINE: 37, KIND: 39, DATA: 40, ASSET: 41, FLAGS: 42, OPTION: 43, STATUS: 45, MSG_ID: 46, REPLY_TO: 47, QUOTE: 48, SEALED: 52, STROKE: 53, PORT: 29, ACCOUNT: 33, BAN: 38, SETTING: 44, INVITE: 56 };
+const P = { PM: 2, UPLOAD: 8, MKDIR: 16, POST: 128, KICK: 512, ANNOUNCE: 1024, ROOMS: 2048, ACCOUNTS: 4096 };
 const $ = id => document.getElementById(id);
 const enc = new TextEncoder(), dec = new TextDecoder();
 
@@ -116,9 +117,10 @@ function dialog(title, parts, buttons) {
   inside.replaceChildren(...parts.map(p => {
     if (typeof p === 'string') return el('p', {}, p);
     if (p instanceof Node) return p;
-    const i = el(p.lines ? 'textarea' : 'input', { value: p.value || '', maxLength: p.max || 4000 });
+    const i = p.choose ? el('select', {}, ...p.choose.map(o => el('option', { value: o, textContent: o, selected: o === p.value }))) : el(p.lines ? 'textarea' : 'input', { value: p.value || '', maxLength: p.max || 4000 });
     if (p.type) i.type = p.type;
     inputs.push(i);
+    if (p.type === 'checkbox') { i.checked = !!p.on; return el('label', { className: 'tick' }, i, p.label); }
     return el('label', {}, p.label, i);
   }));
   row.replaceChildren(...(buttons || ['Cancel', 'OK']).map((b, i, all) => el('button', { value: i === 0 && all.length > 1 ? '' : b, textContent: b, className: i === all.length - 1 ? 'main' : '', type: 'submit' })));
@@ -126,7 +128,7 @@ function dialog(title, parts, buttons) {
     form.onsubmit = null;
     form.onkeydown = e => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') { e.preventDefault(); row.lastElementChild.click(); } };
     // the event for closing an earlier question can arrive when this one is already up
-    d.onclose = () => d.open || done(d.returnValue ? { button: d.returnValue, v: inputs.map(i => i.value) } : null);
+    d.onclose = () => d.open || done(d.returnValue ? { button: d.returnValue, v: inputs.map(i => i.type === 'checkbox' ? i.checked : i.value) } : null);
     d.returnValue = '';
     d.showModal();
     if (inputs[0]) inputs[0].focus();
@@ -177,12 +179,41 @@ function conv(key, title) {
   if (!c) convs.set(key, c = { key, title, items: [], unread: 0, topic: '', members: null, owner: 0, slow: 0, poll: null, typing: '', typingUntil: 0, draft: '', drawn: false });
   return c;
 }
-const roomOf = c => c.key.startsWith('room:') ? +c.key.slice(5) : 0, personOf = c => c.key.startsWith('pm:') ? +c.key.slice(3) : 0;
+const roomOf = c => c.key.startsWith('room:') ? +c.key.slice(5) : 0, isPm = c => c.key.startsWith('pm:'), personOf = c => isPm(c) ? c.uid : 0;
+/* The conversation with one person: known by their account where they have
+ * one, so that it goes on when they leave and come back. */
+const pmOf = uid => [...convs.values()].find(c => isPm(c) && uid && c.uid === uid);
+function pm(uid, login, title) {
+  let c = pmOf(uid) || (login && convs.get('pm:@' + login));
+  if (!c) { c = conv(login ? 'pm:@' + login : 'pm:' + uid, title); c.login = login || ''; c.uid = uid; }
+  if (login && !c.login) c.login = login;
+  if (uid) c.uid = uid;
+  return c;
+}
+/* Is someone we were writing to here (again)? */
+const lookAgain = () => [...convs.values()].filter(c => isPm(c) && c.login && !c.uid).forEach(c => ask(T.MEMBER, [F.LOGIN, c.login]).then(m => {
+  c.uid = m.num(F.USER_ID);
+  if (c.uid && c.away) { c.away = false; note(c, `${m.str(F.NICK)} is here.`); c.title = m.str(F.NICK); badges(); }
+}).catch(() => {}));
+
+/* What was the last thing here when we left, by the room's name; and which rooms may call. */
+const saved = k => { try { return JSON.parse(store(k)) || {}; } catch { return {}; } };
+const seen = saved('kodiak-seen'), rules = saved('kodiak-notify'), RULE = ['Everything', 'My name', 'Nothing'];
+function saw(c, id) {
+  if (!id || isPm(c) || (seen[c.key === 'main' ? '' : c.title] || '') >= id) return;
+  seen[c.key === 'main' ? '' : c.title] = id;
+  store('kodiak-seen', JSON.stringify(seen));
+}
+const rule = c => isPm(c) ? 0 : rules[c.key === 'main' ? '' : c.title] || 0;
+const named = it => !!nick && ((it.text || '').toLowerCase().includes(nick.toLowerCase()) || (it.quote || '').startsWith(nick + ':'));
+const calls = (c, it) => rule(c) === 0 || (rule(c) === 1 && named(it));
+const mayMod = c => !!(perms & P.KICK || (roomOf(c) && c.owner === me));
 const place = m => { const r = m.num(F.ROOM_ID); return r ? convs.get('room:' + r) : convs.get('main'); };
 const where = c => roomOf(c) ? [[F.ROOM_ID, u32(roomOf(c))]] : [];
 
 function push(c, it) {
   if (!c) return;
+  saw(c, it.id);
   it.when = it.when || Date.now() / 1000;
   c.items.push(it);
   if (c.items.length > 800) c.items.splice(0, 200);
@@ -192,11 +223,12 @@ function push(c, it) {
     log.append(draw(it));
     if (end || it.mine) log.scrollTop = log.scrollHeight;
   }
-  if ((!shown || document.hidden) && it.nick && !it.mine && !it.old) { c.unread++; badges(); }
+  if ((!shown || document.hidden) && it.nick && !it.mine && !it.old && calls(c, it)) { c.unread++; badges(); }
 }
 const note = (c, text, kind) => push(c || convs.get('main'), { note: kind || 'note', text });
 
 function draw(it) {
+  if (it.fresh) return el('div', { className: 'fresh' }, 'New since you were last here');
   const time = el('time', {}, clock(it.when));
   if (it.note) return el('div', { className: 'msg ' + it.note }, time, ...rich(it.text));
   const who = el('b', {}, it.emote ? `* ${it.nick} ` : `${it.nick}: `);
@@ -211,7 +243,7 @@ function draw(it) {
       const had = e.nextElementSibling && e.nextElementSibling.className === 'acts';
       document.querySelectorAll('.acts').forEach(x => x.remove());
       if (had) return;
-      const room = roomOf(cur), mod = perms & P.KICK || (room && cur.owner === me), acts = [el('button', { type: 'button', onclick: () => reply(it) }, 'Reply')];
+      const room = roomOf(cur), mod = mayMod(cur), acts = [el('button', { type: 'button', onclick: () => reply(it) }, 'Reply')];
       if (it.mine) acts.push(el('button', { type: 'button', onclick: () => edit(it) }, 'Edit'));
       if (it.mine || mod) acts.push(el('button', { type: 'button', onclick: () => attempt(T.DELETE, [F.ROOM_ID, u32(room)], [F.MSG_ID, unhex(it.id)]) }, 'Delete'));
       e.after(el('div', { className: 'acts' }, ...acts));
@@ -241,7 +273,7 @@ function redraw() {
 }
 
 function badges() {
-  const list = [...convs.values()];
+  const list = [...convs.values()].sort((a, b) => (b.key === 'main') - (a.key === 'main'));       // what waited for us can come before the main chat is there
   $('convs').replaceChildren(...list.map(c => el('button', { className: 'place', onclick: () => open(c), 'aria-current': c === cur && page === 'chat' ? 'page' : 'false' },
     el('span', {}, c.title), c.unread ? el('b', {}, String(c.unread)) : null)),
     el('button', { className: 'place', onclick: rooms }, el('span', {}, 'Rooms…')));
@@ -274,7 +306,7 @@ function show(p) {
 
 function heading() {
   const tools = $('tools');
-  $('title').textContent = page === 'chat' ? cur.title : { files: 'Files', news: 'News', people: 'People' }[page];
+  $('title').textContent = page === 'chat' ? cur.title : { files: 'Files', news: 'News', people: 'People', admin: 'Administer' }[page];
   tools.replaceChildren();
   $('topic').hidden = $('poll').hidden = true;
   if (page !== 'chat') return;
@@ -285,13 +317,21 @@ function heading() {
     $('topic').textContent = extra.join(' · ');
     $('topic').hidden = !extra.length;
   }
-  if (personOf(cur)) {
+  if (isPm(cur)) {
     tools.append(el('button', { onclick: () => { convs.delete(cur.key); open(convs.get('main')); } }, 'Close'));
     $('topic').textContent = 'Not end-to-end encrypted: whoever runs this server could read this conversation.';
     $('topic').hidden = false;
-  } else tools.append(el('button', { onclick: newPoll }, 'Poll'));
+  } else tools.append(el('button', { onclick: more }, 'More…'));
   poll();
   typing();
+}
+/* The less frequent things about a place. */
+function more() {
+  const c = cur, k = c.key === 'main' ? '' : c.title;
+  const choice = (text, small, then) => el('button', { type: 'button', className: 'item', onclick: () => { $('dlg').close(''); then(); } }, el('span', {}, text), el('small', {}, small));
+  dialog(c.title, [el('div', { className: 'list' }, choice('Ask everyone something', 'a poll', newPoll),
+    ...RULE.map((r, i) => choice(`Notify me: ${r.toLowerCase()}`, rule(c) === i ? 'now' : '', () => { rules[k] = i; store('kodiak-notify', JSON.stringify(rules)); })),
+    roomOf(c) && mayMod(c) ? choice(c.keep ? 'Close this room when it is empty' : 'Keep this room when it is empty', c.keep ? 'it stays now' : '', () => attempt(T.ROOMSET, [F.ROOM_ID, u32(roomOf(c))], [F.FLAGS, u32(c.keep ? 0 : 1)])) : '')], ['Close']);
 }
 function typing() { $('typing').textContent = cur && Date.now() < cur.typingUntil ? `${cur.typing} is typing…` : ''; }
 
@@ -327,8 +367,27 @@ function people() {
   const list = ids.map(id => users.get(id)).filter(Boolean).map(u => el('button', { className: 'person' + (u.perms & P.KICK ? ' admin' : u.perms & P.PM ? '' : ' guest') + (u.id === me ? ' self' : ''), onclick: () => person(u) },
     u.pic ? el('img', { src: u.pic, alt: '' }) : el('i'), el('span', {}, u.nick), u.away ? el('small', {}, 'away') : cur && cur.members && u.id === cur.owner ? el('small', {}, 'runs it') : null));
   const bar = t => el('h2', { className: 'bar' }, t);
+  if (perms & P.PM) list.push(el('button', { className: 'person', onclick: members }, el('span', {}, 'Members…')));
   $('people').replaceChildren(bar(cur && cur.members ? 'In this room' : `${users.size} online`), ...list);
   $('p-people').replaceChildren(...list.map(b => { const c = b.cloneNode(true); c.onclick = b.onclick; return c; }));
+}
+
+/* Everyone with an account, here or not: whoever is away gets it later. */
+async function members() {
+  const m = await attempt(T.MEMBERS);
+  if (!m) return;
+  const list = el('div', { className: 'list' }, ...m.all(F.ACCOUNT).map(d => {
+    const name = dec.decode(d.subarray(4)), on = num(d.subarray(0, 4)) & 1;
+    return el('button', { type: 'button', className: 'item', onclick: async () => {
+      $('dlg').close('');
+      const k = await attempt(T.MEMBER, [F.LOGIN, name]);
+      if (!k) return;
+      const uid = k.num(F.USER_ID);
+      if (uid === me) return;
+      open(pm(uid, name, k.str(F.NICK) || name));
+    } }, el('span', {}, name), el('small', {}, on ? 'online' : 'away'));
+  }));
+  dialog('Members', [list], ['Close']);
 }
 
 async function person(u) {
@@ -336,8 +395,12 @@ async function person(u) {
   if (!m) return;
   const idle = Math.floor(m.num(F.COUNT) / 60);
   const r = await dialog(m.str(F.NICK), [m.str(F.TEXT) || '(has not written anything about themselves)',
-    `${m.num(F.KIND) ? 'Has an account here' : 'Guest'}. Connected since ${clock(m.num(F.TIME))}${idle > 1 ? `, last wrote ${idle} minutes ago` : ''}.`], u.id === me || !(perms & P.PM) ? ['Close'] : ['Close', 'Message']);
-  if (r && r.button === 'Message') open(conv('pm:' + u.id, u.nick));
+    `${m.num(F.KIND) ? 'Has an account here' : 'Guest'}. Connected since ${clock(m.num(F.TIME))}${idle > 1 ? `, last wrote ${idle} minutes ago` : ''}.`], u.id === me ? ['Close'] : ['Close', ...(perms & P.KICK ? ['Disconnect…'] : []), ...(perms & P.PM ? ['Message'] : [])]);
+  if (r && r.button === 'Message') open(pm(u.id, m.str(F.AUTHOR), u.nick));
+  if (r && r.button === 'Disconnect…') {
+    const k = await dialog('Disconnect ' + u.nick, [{ label: 'Also ban their address and account', type: 'checkbox' }, { label: 'Reason (for your own records)', max: 200 }], ['Cancel', 'Disconnect']);
+    if (k && k.v[0]) attempt(T.BAN, [F.USER_ID, u32(u.id)], [F.TEXT, k.v[1]]); else if (k) attempt(T.KICK, [F.USER_ID, u32(u.id)]);
+  }
 }
 
 function parseUser(d) {
@@ -402,6 +465,9 @@ async function history(c) {
     else if (id === F.QUOTE) it.quote = dec.decode(d);
     else if (id === F.REPLY_TO) it.to = hex(d);
   }
+  const before = seen[c.key === 'main' ? '' : c.title], first = before ? old.findIndex(o => o.id > before && !o.mine) : -1;
+  if (old.length) saw(c, old[old.length - 1].id);
+  if (first >= 0) old.splice(first, 0, { fresh: true });
   c.items = old.concat(c.items.filter(i => !i.id || !old.some(o => o.id === i.id)));
   if (c === cur && page === 'chat') redraw();
   ask(T.GETPOLL, [F.ROOM_ID, u32(room)]).then(p => gotPoll(c, p)).catch(() => {});
@@ -416,15 +482,16 @@ function event(m) {
     const to = place(m), text = m.str(F.TEXT);
     if (to) to.typingUntil = 0;
     push(to, { id: m.big(F.MSG_ID), nick: m.str(F.NICK), text, emote: m.num(F.EMOTE) === 1, mine: uid === me, when: m.num(F.TIME), quote: m.str(F.QUOTE), to: m.big(F.REPLY_TO) });
-    if (m.str(F.NAME)) play(m.str(F.NAME));
-    else if (uid !== me && nick && text.toLowerCase().includes(nick.toLowerCase())) play('mention');
+    if (to && rule(to) === 2) { /* nothing here calls */ } else if (m.str(F.NAME)) play(m.str(F.NAME));
+    else if (uid !== me && named({ text, quote: m.str(F.QUOTE) })) play('mention');
     typing();
     break;
   }
   case 0x102: {                                                 // a private message
-    const p = conv('pm:' + uid, m.str(F.NICK));
+    const p = pm(uid, m.str(F.AUTHOR), m.str(F.NICK));
     p.typingUntil = 0;
-    push(p, { nick: m.str(F.NICK), text: m.raw(F.SEALED) ? '(encrypted, and this browser has no key for it)' : m.str(F.TEXT), when: m.num(F.TIME) });
+    if (m.num(F.FLAGS) & 1 && !p.late) { p.late = true; note(p, `Kept for you since ${new Date(m.num(F.TIME) * 1000).toLocaleString()}:`); }
+    push(p, { nick: m.str(F.NICK), text: m.raw(F.SEALED) ? '(' + (m.num(F.KIND) ? 'sent you a file, which only the Kodiak program can fetch' : 'encrypted, and this browser has no key for it') + ')' : m.str(F.TEXT), when: m.num(F.TIME) });
     play('message');
     badges();
     break;
@@ -434,10 +501,10 @@ function event(m) {
     if (!d) break;
     const old = users.get(num(d.subarray(0, 4))), u = parseUser(d);
     u.away = m.num(F.FLAGS) & 1;
-    if (!old) { note(convs.get('main'), `${u.nick} joined`); play('join'); }
+    if (!old) { note(convs.get('main'), `${u.nick} joined`); play('join'); lookAgain(); }
     else if (old.nick !== u.nick) {
       note(convs.get('main'), `${old.nick} is now known as ${u.nick}`);
-      if (convs.has('pm:' + u.id)) { convs.get('pm:' + u.id).title = u.nick; badges(); }
+      if (pmOf(u.id)) { pmOf(u.id).title = u.nick; badges(); }
     }
     if (u.id === me) nick = u.nick;
     people();
@@ -445,7 +512,14 @@ function event(m) {
   }
   case 0x104:
     note(convs.get('main'), `${name} left`);
-    if (convs.has('pm:' + uid)) note(convs.get('pm:' + uid), `${name} left`);
+    { const p = pmOf(uid); if (p) {
+      p.uid = 0;
+      if (!p.login) note(p, `${name} left`);
+      else ask(T.MEMBER, [F.LOGIN, p.login]).then(k => {        // they may be here from somewhere else as well
+        p.uid = k.num(F.USER_ID);
+        if (!p.uid && !p.away) { p.away = true; note(p, `${name} left. What you write now waits for them.`); }
+      }).catch(() => {});
+    } }
     users.delete(uid);
     people();
     break;
@@ -464,13 +538,13 @@ function event(m) {
   case 0x111: asset(m.num(F.KIND), m.str(F.NAME), m.num(F.COUNT)); break;
   case 0x113: if (c) note(c, m.str(F.TEXT) ? `${name} is playing: ${m.str(F.TEXT)} (not heard in a browser)` : 'The music stopped.'); break;
   case 0x114: {
-    const t = m.num(F.FLAGS) & 1 ? convs.get('pm:' + uid) : place(m);
+    const t = m.num(F.FLAGS) & 1 ? pmOf(uid) : place(m);
     if (t && uid !== me) { t.typing = name; t.typingUntil = Date.now() + 4000; typing(); }
     break;
   }
   case 0x115: gotPoll(place(m), m); break;
   case 0x116: {
-    const d = m.raw(F.DATA), t = m.num(F.FLAGS) & 1 ? conv('pm:' + uid, m.str(F.NICK)) : place(m);
+    const d = m.raw(F.DATA), t = m.num(F.FLAGS) & 1 ? pm(uid, '', m.str(F.NICK)) : place(m);
     const w = d ? num(d.subarray(0, 2)) : 0, h = d ? num(d.subarray(2, 4)) : 0;
     if (w > 0 && h > 0 && w <= 240 && h <= 240 && d.length === 4 + w * h * 3) push(t, { nick: m.str(F.NICK), text: '[picture]', pic: picture(w, h, d.subarray(4), 3), mine: uid === me, when: m.num(F.TIME) });
     badges();
@@ -487,15 +561,17 @@ function event(m) {
     if (t === cur && page === 'chat') redraw();
     break;
   }
-  case 0x119: perms = m.num(F.PERMS); note(convs.get('main'), 'An administrator changed what you are allowed to do here.'); break;
+  case 0x119: perms = m.num(F.PERMS); $('b-admin').hidden = !(perms & (P.KICK | P.ACCOUNTS)); note(convs.get('main'), 'An administrator changed what you are allowed to do here.'); break;
   case 0x11a:
     if (!c) break;
-    c.owner = uid; c.slow = m.num(F.COUNT);
+    c.owner = uid; c.slow = m.num(F.COUNT); if (c.items.length && !!c.keep !== !!(m.num(F.FLAGS) & 1)) note(c, m.num(F.FLAGS) & 1 ? 'This room stays, also when everyone has left.' : 'This room closes when the last one leaves.');
+    c.keep = m.num(F.FLAGS) & 1;
     if (c === cur) { heading(); people(); }
     break;
   case 0x11b: if (c) { if (c === cur && $('board').open) stroke(m.raw(F.STROKE)); else if (!c.drawn) { c.drawn = true; note(c, `${name} is drawing on the whiteboard. Press Draw to see it.`); } } break;
-  case 0x11c: if (c) { if (c === cur) blank(); note(c, `${name} wiped the whiteboard.`); } break;
-  case 0x11d: if (/ invite /.test(m.str(F.TEXT))) { note(conv('pm:' + uid, m.str(F.NICK)), `${m.str(F.NICK)} invites you to a game, which needs the Kodiak program.`); badges(); } break;
+  case 0x11c: if (c) { if (c === cur) blank(); if (!m.num(F.FLAGS)) note(c, `${name} wiped the whiteboard.`); } break;
+  case 0x120: if (c) guess(c, uid, m); break;
+  case 0x11d: if (/ invite /.test(m.str(F.TEXT))) { note(pm(uid, '', m.str(F.NICK)), `${m.str(F.NICK)} invites you to a game, which needs the Kodiak program.`); badges(); } break;
   case 0x11e: if (c) { convs.delete(c.key); if (c === cur) open(convs.get('main')); note(convs.get('main'), `${c.title}: ${m.str(F.TEXT)}`, 'shout'); badges(); } break;
   case 0x11f: note(m.num(F.ROOM_ID) ? c : convs.get('main'), m.str(F.TEXT)); break;
   }
@@ -553,16 +629,46 @@ function stroke(d) {
   pen.beginPath();
   if (p.length === 1) { pen.arc(p[0][0], p[0][1], d[1] / 2, 0, 7); pen.fill(); } else { p.forEach((q, i) => i ? pen.lineTo(...q) : pen.moveTo(...q)); pen.stroke(); }
 }
+/* Drawing and guessing: the server says whose turn it is; only they are told the word. */
+function guess(c, uid, m) {
+  const kind = m.num(F.KIND), text = m.str(F.TEXT);
+  note(c, text);
+  c.game = kind === 3 ? null : { drawer: uid, word: kind === 1 ? m.str(F.BODY) : c.game && kind === 2 ? c.game.word : '', ends: kind === 4 ? 0 : Date.now() + m.num(F.COUNT) * 1000, said: kind === 1 ? '' : text };
+  if (kind === 3) $('d-say').textContent = text;
+  if (kind === 1 && uid === me) { play('mention'); if (c !== cur || page !== 'chat') open(c); if (!$('board').open) board(); }
+  turnShown();
+}
+function turnShown() {
+  const g = cur && cur.game, left = g ? Math.max(0, Math.round((g.ends - Date.now()) / 1000)) : 0, mine = g && g.drawer === me && g.word;
+  if (!$('board').open) return;
+  $('d-play').textContent = g ? 'Stop' : 'Play…';
+  $('d-wipe').disabled = !(mayMod(cur) || mine);
+  $('d-guess').hidden = !g || !!mine || !g.ends;
+  if (g) $('d-say').textContent = mine ? `Draw this, without letters: ${g.word} (${left} s)` : g.said || `${(users.get(g.drawer) || { nick: 'Someone' }).nick} is drawing. What is it? (${left} s)`;
+}
+$('d-play').onclick = async () => {
+  const c = cur, on = !!c.game;
+  $('d-say').textContent = '';
+  if (await ask(T.GUESS, [F.ROOM_ID, u32(roomOf(c))], ...(on ? [[F.KIND, u8(0)]] : [])).catch(e => { $('d-say').textContent = e.message; return null; })) turnShown();
+};
+$('d-guess').onsubmit = async e => {
+  e.preventDefault();
+  const box = $('d-word'), text = box.value.trim();
+  if (!text) return;
+  box.value = '';
+  await ask(T.CHAT, ...where(cur), [F.TEXT, text]).catch(e => { $('d-say').textContent = e.message; });
+};
+
 const pack = pts => Uint8Array.from([color, width, ...pts.flatMap(([x, y]) => [x >> 8, x & 255, y >> 8, y & 255])]);
 async function board() {
   const c = cur, room = roomOf(c);
   c.drawn = true;
   blank();
-  $('d-wipe').disabled = !(perms & P.KICK || c.owner === me);
+  $('d-say').textContent = '';
   $('d-wipe').onclick = () => ask(T.WIPE, [F.ROOM_ID, u32(room)]).catch(() => {});
   const send = () => { if (line && line.length) ask(T.DRAW, [F.ROOM_ID, u32(room)], [F.STROKE, pack(line)]).catch(e => { $('board').close(); note(c, e.message, 'shout'); }); };
   const at = e => { const r = canvas.getBoundingClientRect(); return [Math.max(0, Math.min(639, Math.round((e.clientX - r.left) * 640 / r.width))), Math.max(0, Math.min(399, Math.round((e.clientY - r.top) * 400 / r.height)))]; };
-  canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); line = [at(e)]; stroke(pack(line)); };
+  canvas.onpointerdown = e => { if (c.game && !(c.game.drawer === me && c.game.word)) return; canvas.setPointerCapture(e.pointerId); line = [at(e)]; stroke(pack(line)); };
   canvas.onpointermove = e => {
     if (!line) return;
     line.push(at(e));
@@ -572,6 +678,7 @@ async function board() {
   canvas.onpointerup = canvas.onpointercancel = () => { send(); line = null; };
   $('board').onclose = () => { c.drawn = false; line = null; };
   $('board').showModal();
+  turnShown();
   const m = await ask(T.DRAWN, [F.ROOM_ID, u32(room)]).catch(() => null);
   if (m) m.all(F.STROKE).forEach(stroke);
 }
@@ -680,16 +787,108 @@ async function write(parent, subject) {
 $('n-new').onclick = () => write(0, '');
 $('n-reply').onclick = () => write(post.id, /^re:/i.test(post.subject) ? post.subject : 'Re: ' + post.subject);
 
+/* ---------------------------------------------------------- administering */
+
+const PERMS = ['Chat', 'Private messages', 'Download', 'Upload', 'Create folders', 'Delete files', 'Read news', 'Post news', 'Delete news', 'Disconnect and mute people', 'Announcements', 'Make rooms', 'Accounts and settings'];
+let tabOf = '';
+const say = t => { $('a-say').textContent = t || ''; };
+/* A change; the list is read again when it worked. */
+const change = (...a) => ask(...a).then(() => { say(''); return admin(); }).catch(e => say(e.message));
+function admin(which) {
+  const tabs = [...(perms & P.ACCOUNTS ? ['Accounts', 'Invites', 'Settings', 'Log'] : []), ...(perms & P.KICK ? ['Bans'] : []), ...(perms & P.ANNOUNCE ? ['Announce'] : [])];
+  if (typeof which === 'string') { tabOf = which; say(''); }
+  if (!tabs.includes(tabOf)) tabOf = tabs[0];
+  $('a-tabs').replaceChildren(...tabs.map(t => el('button', { type: 'button', 'aria-pressed': String(t === tabOf), onclick: () => admin(t) }, t)));
+  return ({ Accounts: accounts, Invites: invites, Settings: config, Log: serverLog, Bans: bans, Announce: announce }[tabOf] || (() => {}))().catch(e => say(e.message));
+}
+const listed = (rows, none, ...buttons) => {
+  $('a-list').replaceChildren(...(rows.length ? rows : [el('p', { className: 'empty' }, none)]));
+  $('a-row').replaceChildren(...buttons);
+};
+const item = (text, small, onclick) => el('button', { type: 'button', className: 'item', onclick }, el('span', {}, text), el('small', {}, small));
+
+async function accounts() {
+  const m = await ask(T.ACCTS);
+  listed(m.all(F.ACCOUNT).map(d => {
+    const p = num(d.subarray(0, 4)) % 0x80000000, waits = num(d.subarray(0, 4)) >= 0x80000000, name = dec.decode(d.subarray(4));
+    return item(name, waits ? 'waits for approval' : p & P.ACCOUNTS ? 'administrator' : p & P.KICK ? 'moderator' : 'member', () => account(name, p, waits));
+  }), 'There are no accounts.', el('button', { onclick: () => account('', 2271) }, 'New account…'));
+}
+async function account(name, p, waits) {
+  const r = await dialog(name || 'New account', [...(name ? [] : [{ label: 'Account name', max: 32 }]), { label: name ? 'New password (empty to leave it as it is)' : 'Password (at least 8 characters)', type: 'password', max: 200 },
+    ...PERMS.map((label, i) => ({ label, type: 'checkbox', on: p >> i & 1 }))], ['Cancel', ...(name ? ['Delete…'] : []), waits ? 'Approve' : 'Save']);
+  if (!r) return;
+  if (r.button === 'Delete…') {
+    if (await dialog('Delete ' + name, ['Delete this account for good? Whoever uses it is disconnected.'], ['Cancel', 'Delete'])) await change(T.DELACCT, [F.LOGIN, name]);
+    return;
+  }
+  const v = name ? [name, ...r.v] : r.v;
+  await change(T.SETACCT, [F.LOGIN, v[0]], [F.PASSWORD, v[1]], [F.PERMS, u32(v.slice(2).reduce((a, on, i) => a + (on ? 2 ** i : 0), 0))]);
+}
+
+async function invites() {
+  const m = await ask(T.INVITES);
+  listed(m.all(F.INVITE).map(d => {
+    const [code, by] = dec.decode(d.subarray(12)).split('\n'), n = num(d.subarray(0, 4));
+    return item(code, `for ${n} more, until ${new Date(num(d.subarray(4, 12)) * 1000).toLocaleDateString()}, by ${by}`, () => invited(code));
+  }), 'There are no open invites.', el('button', { onclick: async () => {
+    const r = await dialog('New invite', [{ label: 'How many people may use it', value: '1', max: 3 }, { label: 'Good for how many days', value: '7', max: 3 }], ['Cancel', 'Make it']);
+    if (!r) return;
+    const n = await ask(T.INVITE, [F.COUNT, u32(Math.max(1, parseInt(r.v[0]) || 1))], [F.TIME, u64(Math.max(1, parseInt(r.v[1]) || 7))]).catch(e => { say(e.message); return null; });
+    if (n) { await admin(); invited(n.str(F.INVITE)); }
+  } }, 'New invite…'));
+}
+async function invited(code) {
+  const link = `${location.origin}/#invite=${code}`, r = await dialog('Invite', ['Whoever opens this link can make an account here. In the Kodiak program, Register asks for the code at the end of it.', { label: 'Link', value: link }], ['Close', 'Withdraw', ...(navigator.share ? ['Share'] : navigator.clipboard ? ['Copy'] : [])]);
+  if (!r) return;
+  if (r.button === 'Withdraw') await change(T.UNINVITE, [F.INVITE, code]);
+  else if (r.button === 'Share') navigator.share({ url: link }).catch(() => {});
+  else navigator.clipboard.writeText(link).then(() => say('Copied.')).catch(() => say('It could not be copied.'));
+}
+
+async function config() {
+  const m = await ask(T.CONFIG);
+  listed(m.all(F.SETTING).map(d => {
+    const [key, kind, help, ...rest] = dec.decode(d).split('\n'), value = rest.join('\n');
+    return item(key, value.length > 40 ? value.slice(0, 40).replace(/\n/g, ' ') + '…' : value.replace(/\n/g, ' ') || '(empty)', async () => {
+      const pick = kind === 'yesno' ? ['yes', 'no'] : kind.includes('|') ? kind.split('|') : null;
+      const r = await dialog(key, [help, { label: 'Value', value, choose: pick, lines: kind === 'lines', max: 8000 }], ['Cancel', 'Set']);
+      if (r) await change(T.SETCONFIG, [F.NAME, key], [F.TEXT, r.v[0]]);
+    });
+  }), 'There is nothing to set.');
+}
+async function serverLog() {
+  const m = await ask(T.LOG);
+  listed(m.all(F.LINE).reverse().map(d => el('p', { className: 'logline' }, el('small', {}, new Date(num(d.subarray(0, 8)) * 1000).toLocaleString() + ' '), dec.decode(d.subarray(11 + num(d.subarray(9, 11)))))), 'Nothing has been written down yet.', el('button', { onclick: () => admin() }, 'Read it again'));
+}
+async function bans() {
+  const m = await ask(T.BANS);
+  listed(m.all(F.BAN).map(d => {
+    const [ip, login, who, reason, by] = dec.decode(d.subarray(8)).split('\n');
+    return item(who || login || ip, `${ip}${login ? ', ' + login : ''}`, async () => {
+      if (await dialog(who || login || ip, [`Address ${ip}${login ? ', account ' + login : ''}. Banned by ${by} on ${new Date(num(d.subarray(0, 8)) * 1000).toLocaleString()}${reason ? ': ' + reason : '.'}`], ['Close', 'Lift the ban'])) await change(T.UNBAN, [F.TIME, d.slice(0, 8)]);
+    });
+  }), 'Nobody is banned.');
+}
+async function announce() {
+  listed([el('p', { className: 'empty' }, 'An announcement appears in red in everyone’s main chat.')], '', el('button', { onclick: async () => {
+    const r = await dialog('Announcement', [{ label: 'For everyone on the server', max: 500 }], ['Cancel', 'Send']);
+    if (r && r.v[0].trim()) ask(T.ANNOUNCE, [F.TEXT, r.v[0]]).then(() => say('Sent.')).catch(e => say(e.message));
+  } }, 'Write one…'));
+}
+
 /* ---------------------------------------------------------- saying things */
 
 async function send() {
-  const box = $('line'), text = box.value.trim(), c = cur, pm = personOf(c);
+  const box = $('line'), text = box.value.trim(), c = cur, pm = isPm(c);
   if (!text) return;
   const emote = text.startsWith('/me ') && !pm, body = emote ? text.slice(4) : text;
   let ok;
   if (pm) {
-    ok = await attempt(T.PM, [F.USER_ID, u32(pm)], [F.TEXT, body]);
+    if (!c.uid && !c.login) { note(c, 'That person is no longer connected.', 'shout'); return; }
+    ok = await attempt(T.PM, c.uid ? [F.USER_ID, u32(c.uid)] : [F.LOGIN, c.login], [F.TEXT, body]);
     if (ok) push(c, { nick, text: body, mine: true });
+    if (ok && ok.num(F.FLAGS) & 1 && !c.away) { c.away = true; note(c, `${c.title} is away. What you write waits on the server until they are back.`); }
   } else if (roomOf(c) && /^\/topic( |$)/.test(text)) ok = await attempt(T.TOPIC, ...where(c), [F.TEXT, text.slice(7)]);
   else ok = await attempt(T.CHAT, ...where(c), [F.TEXT, body], ...(emote ? [[F.EMOTE, u8(1)]] : []), ...(answering ? [[F.REPLY_TO, unhex(answering.id)]] : []));
   if (ok) {                                                     // what was refused stays in the box
@@ -703,6 +902,7 @@ let typed = 0, tab = null;
 $('line').oninput = () => {
   tab = null;
   if (!cur || Date.now() - typed < 2500 || !$('line').value || $('line').value[0] === '/') return;
+  if (isPm(cur) && !cur.uid) return;
   typed = Date.now();
   tell(T.TYPING, personOf(cur) ? [F.USER_ID, u32(personOf(cur))] : [F.ROOM_ID, u32(roomOf(cur))]);
 };
@@ -724,7 +924,10 @@ $('b-emoji').onclick = () => {
   const box = $('emoji');
   box.hidden = !box.hidden;
   box.replaceChildren(...[...assets.values()].filter(a => a.kind === 1 && a.url).map(a => el('button', { type: 'button', title: `:${a.name}:`, 'aria-label': a.name, onclick: () => { $('line').value += `:${a.name}: `; box.hidden = true; $('line').focus(); } }, el('img', { src: a.url, alt: '' }))));
-  if (!box.children.length) box.append(el('p', { className: 'empty' }, 'This server has no emoji.'));
+  if (!cur || isPm(cur)) return;
+  // the soundboard: everyone in the room hears it
+  const c = cur, all = [...assets.values()].filter(a => a.kind === 2);
+  if (all.length) box.append(el('h3', {}, 'Sounds'), ...all.map(a => el('button', { type: 'button', onclick: () => attempt(T.CHAT, ...where(c), [F.TEXT, 'plays ' + a.name], [F.EMOTE, u8(1)], [F.NAME, a.name]) }, a.name)));
 };
 $('b-pic').onclick = () => choose('image/*', async file => {
   const c = cur, pm = personOf(c), img = await createImageBitmap(file).catch(() => null);
@@ -784,7 +987,8 @@ async function login(who, again) {
     } else if (!again && store('kodiak-welcome') !== text) { dialog('Welcome', [text], ['OK']); store('kodiak-welcome', text); }
   }
   const back = again ? [...convs.values()].filter(roomOf) : [];
-  for (const k of [...convs.keys()]) if (k !== 'main') convs.delete(k);       // people's numbers are new after coming back
+  for (const [k, c] of [...convs]) if (k !== 'main' && !c.login) convs.delete(k); else if (c.login) c.uid = 0;       // people's numbers are new after coming back
+  $('b-admin').hidden = !(perms & (P.KICK | P.ACCOUNTS));
   const main = conv('main', 'Main Chat');
   main.items = main.items.filter(i => i.note);
   retry = 0;
@@ -793,7 +997,7 @@ async function login(who, again) {
   const list = await ask(T.USERS);
   list.all(F.USER).forEach(parseUser);
   list.all(F.STATUS).forEach(d => { const u = users.get(num(d.subarray(0, 4))); if (u) u.away = num(d.subarray(4)) & 1; });
-  if (again) { note(main, 'Back again.'); if (page === 'chat') open(main); } else {
+  if (again) { note(main, 'Back again.'); lookAgain(); if (page === 'chat' && !(cur && isPm(cur) && convs.has(cur.key))) open(main); } else {
     if (m.str(F.MOTD)) note(main, m.str(F.MOTD));
     open(main);
     if (matchMedia('(max-width: 600px)').matches) $('app').classList.remove('in');
@@ -834,13 +1038,46 @@ $('login').onsubmit = e => {
   if (noisy) sounds(true);
   connect(who, false);
 };
+/* A new account, with an invite or where the server lets anyone make one. */
+let invite = (/^#invite=([a-z0-9]+)$/i.exec(location.hash) || [])[1] || '';
+async function newAccount() {
+  if (ws) return;
+  const r = await dialog('New account', [invite ? 'You were invited to this server. Choose a name to log in with and a password.' : 'Some servers let anyone make an account; others want an invite code.',
+    { label: 'Account name', max: 32 }, { label: 'Password (at least 8 characters)', type: 'password', max: 200 }, { label: 'The password again', type: 'password', max: 200 }, { label: 'Invite code, if you have one', value: invite, max: 200 }], ['Cancel', 'Make it']);
+  if (!r) return;
+  const [name, pass, twice, code] = r.v, say = t => { $('l-say').textContent = t; };
+  if (pass !== twice) return say('The two passwords are not the same.');
+  const s = ws = new WebSocket(`wss://${location.host}/ws`);
+  let answered = false;
+  s.binaryType = 'arraybuffer';
+  inbox = new Uint8Array(0); queue.length = 0; waiting.clear();
+  s.onmessage = e => received(new Uint8Array(e.data));
+  s.onclose = () => { if (ws === s) ws = null; if (!answered) say('The server could not be reached.'); };
+  s.onopen = async () => {
+    try {
+      const m = await ask(T.REGISTER, [F.LOGIN, name], [F.PASSWORD, pass], ...(code.trim() ? [[F.INVITE, code.trim().replace(/^.*invite=/, '')]] : []));
+      say(m.str(F.TEXT));
+      invite = '';
+      history_clean();
+      $('l-login').value = name.trim().toLowerCase();
+      if (!$('l-nick').value) $('l-nick').value = name.trim();
+      $('l-pass').value = pass;
+    } catch (e) { say(e.message); }
+    answered = true;
+    ws = null;
+    s.close();
+  };
+}
+const history_clean = () => window.history.replaceState(null, '', location.pathname);
+$('l-new').onclick = newAccount;
+if (invite) newAccount();
 $('b-leave').onclick = () => { last = null; bye(''); };
 $('b-back').onclick = () => { $('app').classList.remove('in'); badges(); };
 $('b-sound').onclick = () => sounds(!noisy);
-document.querySelectorAll('[data-page]').forEach(b => { b.onclick = () => { show(b.dataset.page); if (page === 'files') files(cwd); if (page === 'news') { $('n-post').hidden = $('n-reply').hidden = true; news(); } if (page === 'people') { cur = convs.get('main'); people(); } }; });
+document.querySelectorAll('[data-page]').forEach(b => { b.onclick = () => { show(b.dataset.page); if (page === 'files') files(cwd); if (page === 'news') { $('n-post').hidden = $('n-reply').hidden = true; news(); } if (page === 'people') { cur = convs.get('main'); people(); } if (page === 'admin') admin(); }; });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && cur && page === 'chat') { cur.unread = 0; badges(); } if (!document.hidden && last && !ws) { clearTimeout(away); connect(last, true); } });
 setInterval(() => { if (ws && ws.readyState === 1 && me) ask(T.PING).catch(() => {}); }, 45000);
-setInterval(typing, 1000);
+setInterval(() => { typing(); turnShown(); }, 1000);
 $('l-nick').value = store('kodiak-nick');
 $('l-login').value = store('kodiak-login');
 if (noisy) { $('b-sound').textContent = 'Sounds: on'; $('b-sound').setAttribute('aria-pressed', 'true'); }

@@ -19,6 +19,7 @@
     <label>Password <input id="l-pass" name="password" type="password" autocomplete="current-password"></label>
     <p id="l-say" role="alert"></p>
     <button class="main">Connect</button>
+    <button type="button" id="l-new">New account…</button>
     <p class="fine">For encrypted private messages, voice, music and games, use the Kodiak program. In a browser, whoever runs this server could read private messages.</p>
   </div>
 </form>
@@ -31,6 +32,7 @@
       <button data-page="files" class="place">Files</button>
       <button data-page="news" class="place">News</button>
       <button data-page="people" class="place narrow">People</button>
+      <button data-page="admin" id="b-admin" class="place" hidden>Administer</button>
     </div>
     <div class="group last">
       <button id="b-sound" class="place" aria-pressed="false">Sounds: off</button>
@@ -71,13 +73,20 @@
     </section>
 
     <section id="p-people" class="page" hidden></section>
+
+    <section id="p-admin" class="page" hidden>
+      <div id="a-tabs" class="row"></div>
+      <p id="a-say" role="status"></p>
+      <div id="a-list" class="list"></div>
+      <div id="a-row" class="row"></div>
+    </section>
   </main>
 
   <aside id="people" aria-label="People"></aside>
 </div>
 
 <dialog id="dlg"><form method="dialog" class="window"><h2 class="bar"></h2><div class="inside"></div><div class="row end"></div></form></dialog>
-<dialog id="board"><div class="window"><h2 class="bar">Whiteboard</h2><canvas width="640" height="400"></canvas><div class="row"><span id="d-colors"></span><span id="d-widths"></span><button id="d-wipe">Wipe</button><button id="d-close">Close</button></div></div></dialog>
+<dialog id="board"><div class="window"><h2 class="bar">Whiteboard</h2><canvas width="640" height="400"></canvas><p id="d-say" aria-live="polite"></p><form id="d-guess" hidden><input id="d-word" autocomplete="off" maxlength="60" aria-label="Your guess"><button class="main">Guess</button></form><div class="row"><span id="d-colors"></span><span id="d-widths"></span><button id="d-play">Play…</button><button id="d-wipe">Wipe</button><button id="d-close">Close</button></div></div></dialog>
 <input id="pick" type="file" hidden>
 <noscript>Kodiak needs JavaScript to talk to the server.</noscript>
 <script src="/app.js"></script>

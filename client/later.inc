@@ -68,6 +68,12 @@ static void got_member(const Msg *m, const char *login)
     if (*nick)
         copy_str(p->nick, sizeof p->nick, nick);
     free(nick);
+    if (!uid && p->leaving && !p->told_away) {
+        snprintf(note, sizeof note, "%.60s left. What you write now waits for them.", p->nick);
+        text_note(p->text, note);
+        p->told_away = 1;
+    }
+    p->leaving = 0;
     if (uid && was_away && p->told_away) {
         snprintf(note, sizeof note, "%.60s is here.", p->nick);
         text_note(p->text, note);
@@ -109,9 +115,13 @@ static void pm_gone(uint32_t uid)
     if (A.call_uid == uid)
         call_end();
     p->uid = 0;
-    snprintf(note, sizeof note, p->login[0] ? "%.60s left. What you write now waits for them." : "%.60s left.", p->nick);
+    if (p->login[0] && A.conn) {                /* they may be here from another computer as well */
+        p->leaving = 1;
+        ask_member(p->login);
+        return;
+    }
+    snprintf(note, sizeof note, "%.60s left.", p->nick);
     text_note(p->text, note);
-    p->told_away = 1;
 }
 
 /* Someone arrived, or we are back: are any of the people we were writing to here? */
