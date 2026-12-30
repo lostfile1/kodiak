@@ -46,6 +46,11 @@ static time_t last_skip;
 /* what people asked for, and what is still to be said to the room */
 static struct { char *path; uint32_t who; } wanted[20];
 static int nwanted;
+
+/* the vote on what comes next */
+enum { CHOICES = 4 };
+static int voting = 1, poll_on, choice[CHOICES], nchoices;
+static uint32_t votes[CHOICES];
 static char *answers[12];
 static int nanswers;
 
@@ -271,6 +276,19 @@ static void on_frame(const Msg *m, void *ud)
         free(t);
         break;
     }
+    case E_POLL: {
+        /* how our own poll stands */
+        size_t pos = 0, l;
+        uint16_t id;
+        const uint8_t *d;
+        int n = 0;
+        if (rid != room || uid != my_id)
+            break;
+        while (msg_next(m, &pos, &id, &d, &l))
+            if (id == F_OPTION && l >= 4 && n < CHOICES)
+                votes[n++] = rd32(d);
+        break;
+    }
     case E_KICKED: lost = 2; break;             /* thrown out: do not come straight back */
     default: break;
     }
@@ -453,7 +471,7 @@ static int go_online(void)
     member(my_id, 1);
     t = begin(&b, T_ROOM_TOPIC);
     msg_u32(&b, F_ROOM_ID, room);
-    msg_str(&b, F_TEXT, "Radio. !skip for the next track, !songs and !request WORDS to choose one.");
+    msg_str(&b, F_TEXT, "Radio. !skip for the next track, !songs and !request WORDS to choose one, or vote.");
     call(&b, t);
     say("in the room \"%s\" on %s as %s, %d listener%s", room_name, host, nick, listeners(), listeners() == 1 ? "" : "s");
     buf_free(&b);
@@ -469,6 +487,68 @@ static void announce(const char *title)
     msg_str(&b, F_TEXT, title);
     call(&b, t);
     buf_free(&b);
+}
+
+/* Let the room choose between a few of the songs that are coming up. The
+ * poll is an ordinary one, so every client can take part. */
+static void vote_open(const char *playing)
+{
+    Buf b = { 0 };
+    char title[CHOICES][128];
+    nchoices = 0;
+    memset(votes, 0, sizeof votes);
+    for (int i = 0; i < ntracks && nchoices < CHOICES; i++) {
+        int at = (next_track + i) % ntracks, same = 0;
+        title_of(tracks[at], title[nchoices], sizeof title[0]);
+        copy_str(title[nchoices], 80, title[nchoices]);         /* as long as the server lets a choice be */
+        same = !strcmp(title[nchoices], playing);
+        for (int k = 0; k < nchoices; k++)
+            same |= !strcmp(title[k], title[nchoices]);
+        if (!same)
+            choice[nchoices++] = at;
+    }
+    if (nchoices < 2)
+        return;
+    uint32_t t = begin(&b, T_POLL_CREATE);
+    msg_u32(&b, F_ROOM_ID, room);
+    msg_str(&b, F_TEXT, "What should play next?");
+    for (int i = 0; i < nchoices; i++)
+        msg_str(&b, F_NAME, title[i]);
+    poll_on = call(&b, t);                      /* no, while someone else's poll is running */
+    buf_free(&b);
+}
+
+/* End the vote and put what won first in line. Nothing asked for with
+ * !request is pushed back by it. */
+static void vote_close(void)
+{
+    Buf b = { 0 };
+    int best = -1, tied = 0;
+    if (!poll_on)
+        return;
+    poll_on = 0;
+    uint32_t t = begin(&b, T_POLL_CLOSE);
+    msg_u32(&b, F_ROOM_ID, room);
+    call(&b, t);
+    buf_free(&b);
+    for (int i = 0; i < nchoices; i++)
+        if (votes[i] && (best < 0 || votes[i] > votes[best])) {
+            best = i;
+            tied = 1;
+        } else if (votes[i] && votes[i] == votes[best] && rand() % ++tied == 0)
+            best = i;                           /* a tie is decided by chance */
+    if (best < 0 || choice[best] >= ntracks)
+        return;
+    say("voted for: %s (%u vote%s)", tracks[choice[best]], votes[best], votes[best] == 1 ? "" : "s");
+    if (choice[best] >= next_track) {
+        char *won = tracks[choice[best]];       /* the others keep their order */
+        memmove(tracks + next_track + 1, tracks + next_track, sizeof *tracks * (size_t)(choice[best] - next_track));
+        tracks[next_track] = won;
+    } else if (nwanted < 20) {                  /* already played in this round */
+        memmove(wanted + 1, wanted, sizeof wanted[0] * (size_t)nwanted++);
+        wanted[0].path = strdup(tracks[choice[best]]);
+        wanted[0].who = 0;
+    }
 }
 
 /* Wait, handling whatever arrives, until the time is up or something
@@ -490,6 +570,7 @@ static void broadcast_loop(void)
     Buf b = { 0 };
     time_t last_ping = time(NULL), retry_at = 0, answered = 0;
     int playing = 0;
+    poll_on = 0;
     char title[128] = "";
     while (!lost) {
         int want = always || listeners() > 0;
@@ -502,6 +583,8 @@ static void broadcast_loop(void)
             }
         }
         skip_asked = 0;
+        if (!playing && poll_on)
+            vote_close();
         if (!playing && want && time(NULL) >= retry_at) {
             if (next_track >= ntracks)
                 rescan();
@@ -535,6 +618,8 @@ static void broadcast_loop(void)
             }
             playing = 1;
             say("playing %s", title);
+            if (voting && listeners() > 0)
+                vote_open(title);
         }
         idle(playing ? 200 : 1000);
         uint8_t frame[1300];
@@ -581,17 +666,19 @@ static void broadcast_loop(void)
 static void usage(void)
 {
     puts("kodiak-dj - a radio for a Kodiak room\n\n"
-         "usage: kodiak-dj [-l LOGIN] [-n NICK] [-r ROOM] [-p ROOM-PASSWORD] [--shuffle] [--always] host[:port] FOLDER\n\n"
+         "usage: kodiak-dj [-l LOGIN] [-n NICK] [-r ROOM] [-p ROOM-PASSWORD] [--shuffle] [--always] [--no-vote] host[:port] FOLDER\n\n"
          "Plays the music files in FOLDER (and the folders inside it) into ROOM,\n"
          "one after another, for as long as it runs. The room is created if it is\n"
          "not there. Without --always it is silent while nobody else is in the room.\n"
          "People in the room can say !skip for the next track, !songs to see what\n"
-         "there is (or !songs WORDS), and !request WORDS to have one played next.\n\n"
+         "there is (or !songs WORDS), and !request WORDS to have one played next.\n"
+         "While a song plays, a poll in the room decides what comes after it.\n\n"
          "  -l LOGIN     account to log in with (its password comes from $KODIAK_PASSWORD);\n"
          "               without it the radio is a guest, which most servers do not let\n"
          "               create rooms\n"
          "  -n NICK      name shown in the room (default: Radio)\n"
          "  -r ROOM      the room's name (default: Radio)\n"
+         "  --no-vote    do not ask the room what to play next\n"
          "  --shuffle    a new random order on every pass through the folder\n\n"
          "It needs ffmpeg installed. Nothing is played on this computer.");
 }
@@ -612,6 +699,8 @@ int main(int argc, char **argv)
             shuffle = 1;
         else if (!strcmp(argv[i], "--always"))
             always = 1;
+        else if (!strcmp(argv[i], "--no-vote"))
+            voting = 0;
         else if (argv[i][0] == '-') {
             usage();
             return strcmp(argv[i], "-h") != 0;

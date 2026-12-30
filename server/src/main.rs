@@ -2790,6 +2790,8 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
         ..Default::default()
     };
     more::load_rooms(&dir, &mut inner);
+    let Inner { mail, accounts, .. } = &mut inner;
+    mail.retain(|name, _| accounts.contains_key(name)); // deleted from the command line
     let udp = match tokio::net::UdpSocket::bind((cfg.bind.as_str(), cfg.port)).await {
         Ok(s) => Some(s),
         Err(e) => {

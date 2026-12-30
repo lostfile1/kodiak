@@ -338,6 +338,13 @@ void conn_set_nonblocking(Conn *c)
     c->nonblocking = 1;
 }
 
+/* SSL_get_error() also looks at errors left behind by anything else this
+ * thread did with OpenSSL: a write on an earlier connection that had died, a
+ * message that could not be decrypted. Without clearing those first, one such
+ * error made every later connection look broken. */
+static int tls_read(SSL *s, void *d, int n) { ERR_clear_error(); return SSL_read(s, d, n); }
+static int tls_write(SSL *s, const void *d, int n) { ERR_clear_error(); return SSL_write(s, d, n); }
+
 static int wait_io(Conn *c, int sslerr, int ms)
 {
     struct pollfd p = { c->fd, sslerr == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, 0 };
@@ -347,7 +354,7 @@ static int wait_io(Conn *c, int sslerr, int ms)
 static int ssl_write_all(Conn *c, const uint8_t *d, size_t len)
 {
     while (len) {
-        int n = SSL_write(c->ssl, d, (int)(len > 65536 ? 65536 : len));
+        int n = tls_write(c->ssl, d, (int)(len > 65536 ? 65536 : len));
         if (n > 0) {
             d += n;
             len -= (size_t)n;
@@ -362,13 +369,13 @@ static int ssl_write_all(Conn *c, const uint8_t *d, size_t len)
 }
 
 int conn_write(Conn *c, const void *d, size_t n) { return ssl_write_all(c, d, n); }
-int conn_read(Conn *c, void *d, int n) { return SSL_read(c->ssl, d, n); }
+int conn_read(Conn *c, void *d, int n) { return tls_read(c->ssl, d, n); }
 int conn_send(Conn *c, Buf *b) { return ssl_write_all(c, b->d, b->len); }
 
 static int ssl_read_all(Conn *c, uint8_t *d, size_t len)
 {
     while (len) {
-        int n = SSL_read(c->ssl, d, (int)(len > 65536 ? 65536 : len));
+        int n = tls_read(c->ssl, d, (int)(len > 65536 ? 65536 : len));
         if (n <= 0)
             return -1;
         d += n;
@@ -413,7 +420,7 @@ again:
             if (!c->rbuf)
                 abort();
         }
-        int n = SSL_read(c->ssl, c->rbuf + c->rlen, (int)(c->rcap - c->rlen));
+        int n = tls_read(c->ssl, c->rbuf + c->rlen, (int)(c->rcap - c->rlen));
         if (n > 0) {
             c->rlen += (size_t)n;
             continue;
@@ -502,7 +509,7 @@ static int sealed_run(Xfer *x, Conn *c, int fd, char *err, size_t errlen)
             if (piece_crypt(1, x->key, n, last, a, got, z) != wire || ssl_write_all(c, z, (size_t)wire)) { snprintf(err, errlen, "Interrupted. Send it again."); break; }
         } else {
             while (got < wire && !x->cancel) {
-                int r = SSL_read(c->ssl, a + got, wire - got);
+                int r = tls_read(c->ssl, a + got, wire - got);
                 if (r <= 0) break;
                 got += r;
                 x->done = pos + (uint64_t)got;
@@ -574,7 +581,7 @@ static void *xfer_thread(void *arg)
         }
         while (!x->sealed && pos < x->size && !x->cancel) {
             uint64_t want = x->size - pos;
-            int n = SSL_read(c->ssl, buf, (int)(want > 65536 ? 65536 : want));
+            int n = tls_read(c->ssl, buf, (int)(want > 65536 ? 65536 : want));
             if (n <= 0)
                 break;
             if (write(fd, buf, (size_t)n) != n) {

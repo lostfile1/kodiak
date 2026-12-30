@@ -3,6 +3,8 @@
  * "again" after the server was restarted, it checks what had to survive. */
 #define _GNU_SOURCE
 #include "../client/knet.h"
+#include <openssl/err.h>
+#include <openssl/evp.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -69,6 +71,8 @@ static int xfer(const uint8_t *ticket, uint8_t *data, int n, int up)
     conn_close(p.c);
     return got;
 }
+
+static void quiet(const Msg *m, void *ud) { (void)m; (void)ud; }
 
 static uint32_t room_named(P *p, const char *name)
 {
@@ -215,6 +219,16 @@ int main(int argc, char **argv)
     CHECK(!rq(&w, T_GUESS, "4b", F_ROOM_ID, r, F_KIND, "", 1), "only whoever runs the room can stop it");
     CHECK(rq(&a, T_GUESS, "4b", F_ROOM_ID, r, F_KIND, "", 1) && ev(&w, E_GUESS) && strstr(msg_dup_str(&w.m, F_TEXT), "Points"), "which gives the points");
     CHECK(rq(&w, T_DRAW, "4b", F_ROOM_ID, r, F_STROKE, st1, 10), "the whiteboard is everyone's again");
+
+    /* an old OpenSSL error lying about must not look like a lost connection */
+    {
+        static int none;
+        ERR_raise(ERR_LIB_EVP, EVP_R_BAD_DECRYPT);
+        conn_set_nonblocking(g.c);
+        CHECK(!conn_pump(g.c, quiet, &none) && !conn_pump(g.c, quiet, &none), "an error from somewhere else does not end a connection");
+        out(&g);
+        CHECK(in(&g, "", "", "Guest", NULL), "the guest again");
+    }
 
     /* leave it for the restart */
     CHECK(rq(&w, T_ROOM_LEAVE, "4", F_ROOM_ID, r) && rq(&a, T_ROOM_LEAVE, "4", F_ROOM_ID, r), "everyone leaves");
