@@ -211,7 +211,7 @@ static void show_msgs(void)
             WMSetButtonAction(b, msgs_do, (void *)i);
             place(b, 10 + (int)i * 96, 238, 90, 26);
         }
-        WMSetLabelTextColor(label(A.msgwin, "Newest first. Moderators, and whoever runs a room, can delete anything in it.", 10, 274, 424, A.small), A.dark);
+        WMSetLabelTextColor(label(A.msgwin, "Newest first. Moderators, and whoever runs a room, can delete anything in it.", 10, 274, 424, A.small), A.dim);
         show_window(A.msgwin);
     } else
         XMapRaised(A.dpy, WMWidgetXID(A.msgwin));
@@ -400,8 +400,12 @@ static const char *server_key(void)
 /* Ask the server for someone's key; got_pm_key() hears the answer. */
 static void pm_ask_key(PM *p)
 {
-    if (!A.conn || !p->uid)
+    if (!A.conn || (!p->uid && !p->login[0]))
         return;
+    if (!p->uid) {
+        ask_member(p->login);
+        return;
+    }
     begin(T_USER_INFO);
     msg_u32(&rq, F_USER_ID, p->uid);
     submit(K_PMKEY, NULL, NULL, p->uid);
@@ -417,7 +421,7 @@ static void pm_set_key(PM *p, const uint8_t *key, int member)
     int was = p->crypt, had = p->haskey && key && !memcmp(p->key, key, 32);
     if (had && p->crypt != PC_ASK)
         return;                                 /* nothing new */
-    int seen = crypt_peer_check(server_key(), p->nick, key ? key : none);
+    int seen = pm_known(p, key ? key : none);
     p->haskey = key != NULL;
     if (key)
         memcpy(p->key, key, 32);
@@ -426,7 +430,13 @@ static void pm_set_key(PM *p, const uint8_t *key, int member)
     else
         p->crypt = key && crypt_pubkey() ? PC_ON : PC_OFF;
     if (p->crypt == PC_ON && !seen && member)
-        crypt_peer_trust(server_key(), p->nick, key);
+        pm_remember(p, key);
+    if (p->crypt == PC_ON && p->held_file) {
+        char *f = p->held_file;
+        p->held_file = NULL;
+        send_file(p, f);
+        free(f);
+    }
     if (p->crypt == was)
         return;
     if (p->crypt == PC_CHANGED)
@@ -446,6 +456,12 @@ static void got_pm_key(const Msg *m, uint32_t uid)
     const uint8_t *k = m ? msg_get(m, F_PUBKEY, &l) : NULL, *kind = m ? msg_get(m, F_KIND, &kl) : NULL;
     if (!p)
         return;
+    char *login = m ? msg_dup_str(m, F_AUTHOR) : NULL;
+    if (login && *login && !p->login[0]) {
+        text_clean(login, 0);
+        copy_str(p->login, sizeof p->login, login);
+    }
+    free(login);
     pm_set_key(p, k && l == 32 ? k : NULL, kind && kl == 1 && kind[0] == 1);
     if (p->held) {                              /* what was typed while we were asking */
         char *t = p->held;
@@ -460,7 +476,7 @@ static void pm_trust(PM *p)
     uint8_t none[32] = { 0 };
     if (p->crypt != PC_CHANGED)
         return;
-    crypt_peer_trust(server_key(), p->nick, p->haskey ? p->key : none);
+    pm_remember(p, p->haskey ? p->key : none);
     p->crypt = p->haskey && crypt_pubkey() ? PC_ON : PC_OFF;
     text_note(p->text, p->crypt == PC_ON ? "Trusted. Messages are encrypted with their new key." : "Going on without encryption.");
     pm_title(p);
@@ -485,12 +501,18 @@ static void pm_say(PM *p, const char *text)
         return;
     }
     begin(T_PM_SEND);
-    msg_u32(&rq, F_USER_ID, p->uid);
+    if (p->uid)
+        msg_u32(&rq, F_USER_ID, p->uid);
+    else {                                      /* away: the server keeps it for the account */
+        msg_str(&rq, F_LOGIN, p->login);
+        if (n)
+            msg_put(&rq, F_PUBKEY, p->key, 32);
+    }
     if (n)
         msg_put(&rq, F_SEALED, sealed, n);
     else
         msg_str(&rq, F_TEXT, text);
-    submit(K_NONE, NULL, NULL, 0);
+    submit(p->uid ? K_NONE : K_PMSENT, p->login, NULL, 0);
     chat_line(p->text, A.nick, text, 0, 1, 0);
 }
 
@@ -506,7 +528,7 @@ static char *pm_text(const Msg *m, PM *p, uint64_t *when)
         return msg_dup_str(m, F_TEXT);
     }
     if (k && kl == 32 && (p->crypt == PC_ASK || !p->haskey || memcmp(p->key, k, 32))) {
-        int known = crypt_peer_check(server_key(), p->nick, k);
+        int known = pm_known(p, k);
         if (known == 2 || p->haskey)
             pm_set_key(p, k, 0);                /* a different key from before: warns */
         else {
@@ -544,8 +566,12 @@ static void pm_more(WMWidget *w, void *d)
     int i = WMGetPopUpButtonSelectedItem((WMPopUpButton *)w);
     if (i == 0)
         pm_safety(p);
-    else if (i >= 1 && i <= 3)
+    else if (i >= 1 && i <= 5)
         game_offer(p, i - 1);
+    else if (i == 6 && need_conn())
+        send_file_pick(p);
+    else if (i == 7 && need_conn())
+        get_files(p);
 }
 
 /* ------------------------------------------------------------ muting, and running a room */
@@ -623,6 +649,18 @@ static void manage_slow(const Room *r)
     char line[20];
     snprintf(line, sizeof line, "%u", r->slow);
     WMSetTextFieldText(A.rmslow, line);
+    WMSetButtonSelected(A.rmkeep, r->keep);
+}
+
+static void manage_keep(WMWidget *w, void *d)
+{
+    (void)d;
+    if (!find_room(A.rmroom) || !need_conn())
+        return;
+    begin(T_ROOM_SET);
+    msg_u32(&rq, F_ROOM_ID, A.rmroom);
+    msg_u32(&rq, F_FLAGS, WMGetButtonSelected((WMButton *)w) ? FL_KEEP : 0);
+    submit(K_NONE, NULL, NULL, 0);
 }
 
 /* what: 0 mute, 1 put out, 2 hand over */
@@ -686,7 +724,7 @@ static void show_manage(WMWidget *w, void *d)
     A.rmroom = r->id;
     if (!A.rmwin) {
         A.rmwin = WMCreateWindowWithStyle(A.scr, "manage", WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask);
-        WMResizeWidget(A.rmwin, 330, 338);
+        WMResizeWidget(A.rmwin, 330, 362);
         WMSetWindowCloseAction(A.rmwin, manage_close, NULL);
         A.rmowner = label(A.rmwin, "", 12, 8, 306, A.bold);
         A.rmlist = WMCreateList(A.rmwin);
@@ -708,9 +746,13 @@ static void show_manage(WMWidget *w, void *d)
         WMSetButtonText(b, "Set");
         WMSetButtonAction(b, manage_set, r);    /* any non-NULL value means the password */
         place(b, 252, 242, 66, 26);
-        WMSetLabelTextColor(label(A.rmwin, "An empty password opens the room to everyone. Anyone put", 12, 280, 312, A.small), A.dark);
-        WMSetLabelTextColor(label(A.rmwin, "out can come back in ten minutes. /topic TEXT sets the topic;", 12, 294, 312, A.small), A.dark);
-        WMSetLabelTextColor(label(A.rmwin, "F2 lists messages, to delete any of them.", 12, 308, 312, A.small), A.dark);
+        A.rmkeep = WMCreateSwitchButton(A.rmwin);
+        WMSetButtonText(A.rmkeep, "Keep this room when everyone has left");
+        place(A.rmkeep, 12, 274, 306, 20);
+        WMSetButtonAction(A.rmkeep, manage_keep, NULL);
+        WMSetLabelTextColor(label(A.rmwin, "An empty password opens the room to everyone. Anyone put", 12, 302, 312, A.small), A.dim);
+        WMSetLabelTextColor(label(A.rmwin, "out can come back in ten minutes. /topic TEXT sets the topic;", 12, 316, 312, A.small), A.dim);
+        WMSetLabelTextColor(label(A.rmwin, "F2 lists messages, to delete any of them.", 12, 330, 312, A.small), A.dim);
         show_window(A.rmwin);
     } else
         XMapRaised(A.dpy, WMWidgetXID(A.rmwin));
@@ -724,10 +766,11 @@ static void show_manage(WMWidget *w, void *d)
 
 static void got_room_info(const Msg *m, uint32_t owner)
 {
-    uint32_t rid = 0, slow = 0;
+    uint32_t rid = 0, slow = 0, keep = 0;
     char note[200];
     msg_get_u32(m, F_ROOM_ID, &rid);
     msg_get_u32(m, F_COUNT, &slow);
+    msg_get_u32(m, F_FLAGS, &keep);
     Room *r = find_room(rid);
     if (!r)
         return;
@@ -741,6 +784,9 @@ static void got_room_info(const Msg *m, uint32_t owner)
         text_note(r->text, note);
     }
     r->owner = owner;
+    if (r->informed && (int)(keep & FL_KEEP) != r->keep)
+        text_note(r->text, keep & FL_KEEP ? "This room stays from now on, also when everyone has left." : "This room closes when the last one leaves.");
+    r->keep = keep & FL_KEEP;
     r->slow = slow;
     r->informed = 1;
     WMSetButtonEnabled(r->bmanage, runs_room(r));
@@ -864,8 +910,8 @@ static void show_keys(void)
     WMSetTextFieldSecure(A.keypass, True);
     place(A.keypass, 124, 201, 120, 24);
     place(button(A.keywin, "Add This Computer", keys_add), 252, 200, 136, 26);
-    WMSetLabelTextColor(label(A.keywin, crypt_path(), 12, 236, 376, A.small), A.dark);
-    WMSetLabelTextColor(label(A.keywin, "holds this computer's key. Anyone who can read that file can use it.", 12, 250, 376, A.small), A.dark);
+    WMSetLabelTextColor(label(A.keywin, crypt_path(), 12, 236, 376, A.small), A.dim);
+    WMSetLabelTextColor(label(A.keywin, "holds this computer's key. Anyone who can read that file can use it.", 12, 250, 376, A.small), A.dim);
     show_window(A.keywin);
     keys_reload();
 }

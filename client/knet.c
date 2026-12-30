@@ -456,7 +456,7 @@ static void xfer_fail(Xfer *x, const char *why)
 
 #define FAIL(why) do { snprintf(x->err, sizeof x->err, "%s", (why)); final = x->cancel ? XF_CANCEL : XF_FAIL; } while (0)
 
-uint64_t sealed_size(uint64_t plain) { return plain + PIECE_TAG * (plain ? (plain + PIECE - 1) / PIECE : 1); }
+uint64_t sealed_size(uint64_t plain) { return plain + SEAL_TAG * (plain ? (plain + SEAL_PIECE - 1) / SEAL_PIECE : 1); }
 
 int piece_crypt(int seal, const uint8_t key[32], uint64_t n, int last, const uint8_t *in, int len, uint8_t *out)
 {
@@ -465,40 +465,40 @@ int piece_crypt(int seal, const uint8_t key[32], uint64_t n, int last, const uin
     uint8_t iv[12] = { 0 };
     iv[0] = last ? 1 : 0;
     for (int i = 0; i < 8; i++) iv[4 + i] = (uint8_t)(n >> (56 - 8 * i));
-    if (!seal && len < PIECE_TAG)
+    if (!seal && len < SEAL_TAG)
         return -1;
     EVP_CIPHER_CTX *e = EVP_CIPHER_CTX_new();
-    int did = 0, more = 0, body = seal ? len : len - PIECE_TAG, ok = 0;
+    int did = 0, more = 0, body = seal ? len : len - SEAL_TAG, ok = 0;
     if (!e)
         return -1;
     if (seal)
         ok = EVP_EncryptInit_ex(e, EVP_chacha20_poly1305(), NULL, key, iv) == 1 && EVP_EncryptUpdate(e, out, &did, in, body) == 1
-            && EVP_EncryptFinal_ex(e, out + did, &more) == 1 && EVP_CIPHER_CTX_ctrl(e, EVP_CTRL_AEAD_GET_TAG, PIECE_TAG, out + body) == 1;
+            && EVP_EncryptFinal_ex(e, out + did, &more) == 1 && EVP_CIPHER_CTX_ctrl(e, EVP_CTRL_AEAD_GET_TAG, SEAL_TAG, out + body) == 1;
     else
         ok = EVP_DecryptInit_ex(e, EVP_chacha20_poly1305(), NULL, key, iv) == 1 && EVP_DecryptUpdate(e, out, &did, in, body) == 1
-            && EVP_CIPHER_CTX_ctrl(e, EVP_CTRL_AEAD_SET_TAG, PIECE_TAG, (void *)(in + body)) == 1 && EVP_DecryptFinal_ex(e, out + did, &more) == 1;
+            && EVP_CIPHER_CTX_ctrl(e, EVP_CTRL_AEAD_SET_TAG, SEAL_TAG, (void *)(in + body)) == 1 && EVP_DecryptFinal_ex(e, out + did, &more) == 1;
     EVP_CIPHER_CTX_free(e);
-    return ok ? (seal ? body + PIECE_TAG : body) : -1;
+    return ok ? (seal ? body + SEAL_TAG : body) : -1;
 }
 
 /* The sealed kind of transfer: always from the start, a piece at a time.
  * Returns 1 when all of it went through. */
 static int sealed_run(Xfer *x, Conn *c, int fd, char *err, size_t errlen)
 {
-    uint8_t *a = malloc(PIECE + PIECE_TAG), *z = malloc(PIECE + PIECE_TAG);
+    uint8_t *a = malloc(SEAL_PIECE + SEAL_TAG), *z = malloc(SEAL_PIECE + SEAL_TAG);
     uint64_t pos = 0, n = 0;
     if (!a || !z)
         abort();
     while (pos < x->size && !x->cancel) {
         uint64_t left = x->size - pos;
-        int wire = left > PIECE + PIECE_TAG ? PIECE + PIECE_TAG : (int)left, last = (uint64_t)wire == left, got = 0;
+        int wire = left > SEAL_PIECE + SEAL_TAG ? SEAL_PIECE + SEAL_TAG : (int)left, last = (uint64_t)wire == left, got = 0;
         if (x->upload) {
-            while (got < wire - PIECE_TAG) {
-                ssize_t r = read(fd, a + got, (size_t)(wire - PIECE_TAG - got));
+            while (got < wire - SEAL_TAG) {
+                ssize_t r = read(fd, a + got, (size_t)(wire - SEAL_TAG - got));
                 if (r <= 0) break;
                 got += (int)r;
             }
-            if (got != wire - PIECE_TAG) { snprintf(err, errlen, "The file changed while it was being sent."); break; }
+            if (got != wire - SEAL_TAG) { snprintf(err, errlen, "The file changed while it was being sent."); break; }
             if (piece_crypt(1, x->key, n, last, a, got, z) != wire || ssl_write_all(c, z, (size_t)wire)) { snprintf(err, errlen, "Interrupted. Send it again."); break; }
         } else {
             while (got < wire && !x->cancel) {

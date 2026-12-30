@@ -372,3 +372,172 @@ int fleet_sunk(const char *b, const uint8_t *shot, int hit)
             return 0;
     return b[hit] != '.';
 }
+
+/* ------------------------------------------------------------ Go */
+
+void go_new(Go *g, int size)
+{
+    memset(g, 0, sizeof *g);
+    g->size = size < 5 ? 5 : size > 19 ? 19 : size;
+    g->black = 1;
+}
+
+static int go_near(const Go *g, int p, int k)
+{
+    int n = g->size, x = p % n, y = p / n;
+    if (k == 0) return x > 0 ? p - 1 : -1;
+    if (k == 1) return x < n - 1 ? p + 1 : -1;
+    if (k == 2) return y > 0 ? p - n : -1;
+    return y < n - 1 ? p + n : -1;
+}
+
+/* The group at p: how many stones (listed in out), and whether it has a free point next to it. */
+static int go_group(const Go *g, int p, int out[361], int *breathes)
+{
+    char in[361] = { 0 }, c = g->at[p];
+    int n = 0;
+    *breathes = 0;
+    out[n++] = p;
+    in[p] = 1;
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < 4; k++) {
+            int q = go_near(g, out[i], k);
+            if (q < 0)
+                continue;
+            if (!g->at[q])
+                *breathes = 1;
+            else if (g->at[q] == c && !in[q]) {
+                in[q] = 1;
+                out[n++] = q;
+            }
+        }
+    return n;
+}
+
+static uint64_t go_hash(const Go *g)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < g->size * g->size; i++)
+        h = (h ^ (uint8_t)g->at[i]) * 1099511628211ull;
+    return h;
+}
+
+int go_play(Go *g, int at)
+{
+    int list[361], breathes;
+    Go was;
+    if (g->passes >= 2 || at < 0 || at >= g->size * g->size || g->at[at])
+        return 0;
+    was = *g;
+    char me = g->black ? 'b' : 'w';
+    if (!g->nseen)
+        g->seen[g->nseen++] = go_hash(g);
+    g->at[at] = me;
+    for (int k = 0; k < 4; k++) {
+        int q = go_near(g, at, k);
+        if (q < 0 || !g->at[q] || g->at[q] == me)
+            continue;
+        int n = go_group(g, q, list, &breathes);
+        for (int i = 0; !breathes && i < n; i++)
+            g->at[list[i]] = 0;
+    }
+    go_group(g, at, list, &breathes);
+    uint64_t h = go_hash(g);
+    int ok = breathes;                          /* no suicide */
+    for (int i = 0; i < g->nseen; i++)
+        ok &= g->seen[i] != h;
+    if (!ok) {
+        *g = was;
+        return 0;
+    }
+    if (g->nseen == 1024)
+        memmove(g->seen, g->seen + 1, sizeof(uint64_t) * (size_t)--g->nseen);
+    g->seen[g->nseen++] = h;
+    g->black = !g->black;
+    g->passes = 0;
+    return 1;
+}
+
+int go_pass(Go *g)
+{
+    if (g->passes < 2)
+        g->passes++;
+    g->black = !g->black;
+    return g->passes >= 2;
+}
+
+void go_score(const Go *g, double *black, double *white)
+{
+    char done[361] = { 0 };
+    int n = g->size * g->size, b = 0, w = 0, list[361];
+    for (int i = 0; i < n; i++) {
+        if (g->at[i]) {
+            b += g->at[i] == 'b';
+            w += g->at[i] == 'w';
+            continue;
+        }
+        if (done[i])
+            continue;
+        int c = 0, sees = 0;                    /* an empty area belongs to whoever alone borders on it */
+        list[c++] = i;
+        done[i] = 1;
+        for (int j = 0; j < c; j++)
+            for (int k = 0; k < 4; k++) {
+                int q = go_near(g, list[j], k);
+                if (q < 0)
+                    continue;
+                if (g->at[q])
+                    sees |= g->at[q] == 'b' ? 1 : 2;
+                else if (!done[q]) {
+                    done[q] = 1;
+                    list[c++] = q;
+                }
+            }
+        b += sees == 1 ? c : 0;
+        w += sees == 2 ? c : 0;
+    }
+    *black = b;
+    *white = w + 6.5;
+}
+
+/* ------------------------------------------------------------ Connect Four */
+
+void four_new(Four *f)
+{
+    memset(f, 0, sizeof *f);
+    f->black = 1;
+    f->last = -1;
+}
+
+int four_play(Four *f, int column)
+{
+    if (column < 0 || column > 6 || four_state(f, NULL) != G_ON)
+        return 0;
+    for (int y = 5; y >= 0; y--)
+        if (!f->at[y * 7 + column]) {
+            f->at[f->last = y * 7 + column] = f->black ? 'b' : 'w';
+            f->black = !f->black;
+            return 1;
+        }
+    return 0;
+}
+
+int four_state(const Four *f, int line[4])
+{
+    static const int dx[4] = { 1, 0, 1, 1 }, dy[4] = { 0, 1, 1, -1 };
+    int full = 1;
+    for (int i = 0; i < 42; i++) {
+        full &= f->at[i] != 0;
+        for (int k = 0; k < 4 && f->at[i]; k++) {
+            int x = i % 7, y = i / 7, n = 1;
+            while (n < 4 && x + dx[k] * n < 7 && y + dy[k] * n >= 0 && y + dy[k] * n < 6 && f->at[(y + dy[k] * n) * 7 + x + dx[k] * n] == f->at[i])
+                n++;
+            if (n == 4) {
+                for (int j = 0; line && j < 4; j++)
+                    line[j] = (y + dy[k] * j) * 7 + x + dx[k] * j;
+                return G_WON;
+            }
+        }
+    }
+    return full ? G_DRAWN : G_ON;
+}

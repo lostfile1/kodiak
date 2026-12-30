@@ -37,7 +37,7 @@ kodiak-dj: dj.c knet.c voice.c knet.h voice.h
 main.o knet.o voice.o crypt.o uvoice.o: knet.h voice.h crypt.h uvoice.h
 main.o games.o: games.h
 main.o textwidth.o: textwidth.h
-main.o: comfort.inc social.inc extra.inc play.inc
+main.o: comfort.inc social.inc extra.inc play.inc later.inc
 
 install: all
 	install -Dm755 kodiak $(DESTDIR)$(PREFIX)/bin/kodiak

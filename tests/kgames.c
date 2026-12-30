@@ -45,5 +45,46 @@ int main(void)
     memset(b, '.', 100); b[100] = 0; memcpy(b + 6, "aaaa", 4); b[10] = 'a'; memcpy(b + 20, "bbbb", 4); memcpy(b + 30, "ccc", 3); memcpy(b + 40, "ddd", 3); memcpy(b + 50, "ee", 2);
     CHECK(!fleet_valid(b), "battleship: nor one with a ship around the corner");
     { uint8_t s[100] = { 0 }; s[50] = 1; int one = fleet_sunk(b, s, 50); s[51] = 1; CHECK(!one && fleet_sunk(b, s, 51), "battleship: a ship sinks with its last square"); }
+    {
+        Go g;
+        double b, w;
+        go_new(&g, 9);
+        CHECK(go_play(&g, 0) && !go_play(&g, 0) && go_play(&g, 1) && go_play(&g, 40) && go_play(&g, 9) && !g.at[0], "Go: a stone with no free point is taken");
+        CHECK(!go_play(&g, 0), "Go: nobody may put a stone where it cannot live");
+        /* a ko: Black .X.  White takes, Black may not take straight back */
+        go_new(&g, 9);
+        int ko[] = { 1, 2, 9, 12, 19, 20, 11, 10 };     /* b1 w2 b9 w12 b19 w20 b11, then white 10 takes 11 */
+        int ok = 1;
+        for (int i = 0; i < 8; i++) ok &= go_play(&g, ko[i]);
+        CHECK(ok && !g.at[11] && g.at[10] == 'w', "Go: a ko is taken");
+        CHECK(!go_play(&g, 11), "Go: and not taken straight back");
+        CHECK(go_play(&g, 80) && go_play(&g, 70) && go_play(&g, 11) && !g.at[10], "Go: but after a move elsewhere it is");
+        go_new(&g, 9);
+        for (int i = 0; i < 9; i++) { go_play(&g, 27 + i); go_play(&g, 36 + i); }
+        CHECK(!go_pass(&g) && go_pass(&g) && !go_play(&g, 0), "Go: two passes end it");
+        go_score(&g, &b, &w);
+        CHECK(b == 36 && w == 51.5, "Go: the count");
+        go_new(&g, 13);
+        unsigned r = 7;
+        int played = 0;
+        for (int i = 0; i < 20000; i++) { r = r * 1103515245u + 12345; played += go_play(&g, (int)(r >> 8) % 169); }
+        CHECK(played > 150, "Go: a long random game keeps to the rules");
+    }
+    {
+        Four f;
+        int l[4], cols[] = { 0, 1, 0, 1, 0, 1 };
+        four_new(&f);
+        int ok = 1;
+        for (int i = 0; i < 6; i++) ok &= four_play(&f, cols[i]);
+        CHECK(ok && four_state(&f, l) == G_ON && four_play(&f, 0) && four_state(&f, l) == G_WON && l[0] == 14 && l[3] == 35, "Connect Four: four in a column");
+        CHECK(!four_play(&f, 3), "Connect Four: nothing after that");
+        four_new(&f);
+        int diag[] = { 0, 1, 1, 2, 2, 3, 2, 3, 3, 6, 3 };
+        for (int i = 0; i < 11; i++) four_play(&f, diag[i]);
+        CHECK(four_state(&f, l) == G_WON, "Connect Four: four on a slant");
+        four_new(&f);
+        for (int i = 0; i < 6; i++) four_play(&f, 5);
+        CHECK(!four_play(&f, 5) && !four_play(&f, 7) && !four_play(&f, -1), "Connect Four: a full column takes no more");
+    }
     printf("\n%s\n", fails ? "FAILED" : "ALL PASSED"); return fails != 0;
 }

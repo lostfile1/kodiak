@@ -35,12 +35,21 @@ static void pref_put_int(const char *key, int n)
 
 /* Chat views have their own colours and fonts, so that they can be dark
  * and larger than the rest of the windows. Read once, at startup. */
+/* 0 light, 1 dark, 2 the colours of the Window Maker theme */
+static int pref_look(void)
+{
+    int r = pref_int("ChatLook", -1, -1, 2);
+    return r < 0 ? pref_yes("DarkChat", 0) : r;
+}
+
 static void theme_load(void)
 {
-    int dark = pref_yes("DarkChat", 0), size = pref_int("ChatSize", 12, 9, 24);
+    int look = pref_look(), dark = look == 1, size = pref_int("ChatSize", 12, 9, 24);
     A.cfont = WMSystemFontOfSize(A.scr, size);
     A.cbold = WMBoldSystemFontOfSize(A.scr, size);
     A.csmall = WMSystemFontOfSize(A.scr, size > 11 ? size - 2 : size);
+    if (look == 2 && wm_theme())
+        return;
     if (dark) {
         A.c_bg = WMCreateRGBColor(A.scr, 0x1e1e, 0x1f1f, 0x2424, False);
         A.c_text = WMCreateRGBColor(A.scr, 0xe6e6, 0xe6e6, 0xe6e6, False);
@@ -270,17 +279,17 @@ static void got_user_info(const Msg *m)
     label(A.iwin, *about ? about : "(has not written anything about themselves)", 12, 32, 356, NULL);
     snprintf(line, sizeof line, "%s%s%s", member ? "Has an account here" : "Guest", flags & UF_AWAY ? ", away" : "",
              is_ignored(nick) ? ", ignored by you" : "");
-    WMSetLabelTextColor(label(A.iwin, line, 12, 58, 356, A.small), A.dark);
+    WMSetLabelTextColor(label(A.iwin, line, 12, 58, 356, A.small), A.dim);
     time_t tt = (time_t)since;
     fmt_time(when, sizeof when, "%H:%M on %d %b", tt);
     if (idle < 120)
         snprintf(line, sizeof line, "Connected since %s, active just now", when);
     else
         snprintf(line, sizeof line, "Connected since %s, last wrote %u minutes ago", when, idle / 60);
-    WMSetLabelTextColor(label(A.iwin, line, 12, 76, 356, A.small), A.dark);
+    WMSetLabelTextColor(label(A.iwin, line, 12, 76, 356, A.small), A.dim);
     if (*host) {
         snprintf(line, sizeof line, "Account: %s    Address: %s", *login ? login : "(none)", host);
-        WMSetLabelTextColor(label(A.iwin, line, 12, 94, 356, A.small), A.dark);
+        WMSetLabelTextColor(label(A.iwin, line, 12, 94, 356, A.small), A.dim);
     }
     WMButton *bm = button(A.iwin, "Message", info_message), *bi = button(A.iwin, is_ignored(nick) ? "Stop Ignoring" : "Ignore", info_ignore);
     place(bm, 12, 138, 100, 26);
@@ -530,7 +539,7 @@ static void show_logsearch(WMWidget *w, void *d)
     place(A.lstext, 10, 42, 540, 326);
     log_base(base, sizeof base);
     snprintf(hint, sizeof hint, "Logs are plain text files in %s", base);
-    WMSetLabelTextColor(label(A.lswin, hint, 10, 374, 540, A.small), A.dark);
+    WMSetLabelTextColor(label(A.lswin, hint, 10, 374, 540, A.small), A.dim);
     show_window(A.lswin);
     logsearch_go(NULL, NULL);
     WMSetFocusToWidget(A.lsfield);
@@ -566,8 +575,8 @@ static void prefs_save(WMWidget *w, void *d)
     (void)w; (void)d;
     static const char *vol[3] = { "VolVoice", "VolMusic", "VolSounds" };
     char *away = field(A.pf_away), *about = field(A.pf_about), *key = field(A.pf_key);
-    int dark = WMGetButtonSelected(A.pf_dark), size = 10 + 2 * WMGetPopUpButtonSelectedItem(A.pf_size);
-    int look = dark != pref_yes("DarkChat", 0) || size != pref_int("ChatSize", 12, 9, 24);
+    int dark = WMGetPopUpButtonSelectedItem(A.pf_dark), size = 10 + 2 * WMGetPopUpButtonSelectedItem(A.pf_size);
+    int look = dark != pref_look() || size != pref_int("ChatSize", 12, 9, 24);
     if (WMGetButtonSelected(A.pf_ptt) && XStringToKeysym(*key ? key : "F8") == NoSymbol) {
         WMRunAlertPanel(A.scr, A.prefwin, "Preferences",
                         "That is not the name of a key. Use names such as F8, Pause, Scroll_Lock or Control_R.", "OK", NULL, NULL);
@@ -589,7 +598,8 @@ static void prefs_save(WMWidget *w, void *d)
         pref_put_int(vol[i], WMGetSliderValue(A.pf_vol[i]));
     pref_put("PushToTalk", WMGetButtonSelected(A.pf_ptt) ? "YES" : "NO");
     pref_put("TalkKey", *key ? key : "F8");
-    pref_put("DarkChat", dark ? "YES" : "NO");
+    pref_put("DarkChat", dark == 1 ? "YES" : "NO");      /* what versions before 0.8 look at */
+    pref_put_int("ChatLook", dark);
     pref_put_int("ChatSize", size);
     WMSynchronizeUserDefaults(A.ud);
     wfree(away); wfree(about); wfree(key);
@@ -606,7 +616,7 @@ static void prefs_save(WMWidget *w, void *d)
     send_about();
     prefs_close(NULL, NULL);
     if (look)
-        alert("The dark chat and text size settings take effect the next time you start Kodiak.");
+        alert("The colours and the text size take effect the next time you start Kodiak.");
     flush_alerts();
 }
 
@@ -658,22 +668,28 @@ static void show_prefs(WMWidget *w, void *d)
         WMSetSliderContinuous(A.pf_vol[i], True);
         WMSetSliderAction(A.pf_vol[i], prefs_slide, (void *)(long)i);
     }
-    WMSetLabelTextColor(label(A.prefwin, "quiet", 78, 246, 60, A.small), A.dark);
+    WMSetLabelTextColor(label(A.prefwin, "quiet", 78, 246, 60, A.small), A.dim);
     WMSetLabelTextAlignment(label(A.prefwin, "louder than sent", 258, 246, 120, A.small), WARight);
     A.pf_ptt = pref_switch("Push to talk: the microphone is on only while I hold", 268, pref_yes("PushToTalk", 0));
     WMResizeWidget(A.pf_ptt, 336, 20);
     A.pf_key = WMCreateTextField(A.prefwin);
     place(A.pf_key, 352, 266, 64, 24);
     WMSetTextFieldText(A.pf_key, key && *key ? key : "F8");
-    WMSetLabelTextColor(label(A.prefwin, "The key works from any window while a room's Talk or a Call is ticked.", 34, 290, 386, A.small), A.dark);
+    WMSetLabelTextColor(label(A.prefwin, "The key works from any window while a room's Talk or a Call is ticked.", 34, 290, 386, A.small), A.dim);
 
     A.pf_noise = pref_switch("Take steady noise (fans, hiss) out of my microphone", 308, voice_can_clean() && pref_yes("NoiseSuppression", 1));
     A.pf_echo = pref_switch("Cancel echo from my speakers", 330, voice_can_clean() && pref_yes("EchoCancellation", 1));
     WMSetButtonEnabled(A.pf_noise, voice_can_clean());
     WMSetButtonEnabled(A.pf_echo, voice_can_clean());
 
-    label(A.prefwin, "Chat appearance", 12, 360, 200, A.bold);
-    A.pf_dark = pref_switch("Dark chat (light text on a dark background)", 382, pref_yes("DarkChat", 0));
+    label(A.prefwin, "Appearance", 12, 360, 200, A.bold);
+    label(A.prefwin, "Colours:", 14, 385, 70, NULL);
+    A.pf_dark = WMCreatePopUpButton(A.prefwin);
+    place(A.pf_dark, 86, 382, 220, 22);
+    WMAddPopUpButtonItem(A.pf_dark, "Light");
+    WMAddPopUpButtonItem(A.pf_dark, "Dark");
+    WMAddPopUpButtonItem(A.pf_dark, "Like my Window Maker theme");
+    WMSetPopUpButtonSelectedItem(A.pf_dark, pref_look());
     label(A.prefwin, "Text size:", 14, 412, 70, NULL);
     A.pf_size = WMCreatePopUpButton(A.prefwin);
     place(A.pf_size, 86, 409, 70, 22);
@@ -682,7 +698,7 @@ static void show_prefs(WMWidget *w, void *d)
         WMAddPopUpButtonItem(A.pf_size, num);
     }
     WMSetPopUpButtonSelectedItem(A.pf_size, (pref_int("ChatSize", 12, 9, 24) - 10) / 2 > 5 ? 5 : (pref_int("ChatSize", 12, 9, 24) - 10) / 2);
-    WMSetLabelTextColor(label(A.prefwin, "These two take effect the next time Kodiak starts.", 14, 438, 400, A.small), A.dark);
+    WMSetLabelTextColor(label(A.prefwin, "These two take effect the next time Kodiak starts.", 14, 438, 400, A.small), A.dim);
 
     place(button(A.prefwin, "Cancel", prefs_close), 238, 470, 86, 26);
     place(button(A.prefwin, "Save", prefs_save), 332, 470, 86, 26);

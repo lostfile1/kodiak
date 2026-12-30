@@ -948,7 +948,7 @@ static void got_banner(const Msg *m, int asked)
     text_add(t, A.font, A.black, text);
     WMThawText(t);
     if (must) {
-        WMSetLabelTextColor(label(A.wwin, "This server asks you to accept this before you can use it.", 10, 276, 460, A.small), A.dark);
+        WMSetLabelTextColor(label(A.wwin, "This server asks you to accept this before you can use it.", 10, 276, 460, A.small), A.dim);
         place(button(A.wwin, "Disconnect", welcome_refuse), 268, 302, 100, 26);
         WMButton *ok = WMCreateCommandButton(A.wwin);
         WMSetButtonText(ok, "I Accept");
@@ -1125,7 +1125,7 @@ static void show_settings(WMWidget *w, void *d)
     WMSetTextEditable(A.settext, True);
     place(A.setfield, 10, 252, 540, 24);
     place(A.settext, -4000, 252, 540, 118);
-    WMSetLabelTextColor(label(A.setwin, "Changes apply at once and are written to the server's config.toml.", 10, 386, 360, A.small), A.dark);
+    WMSetLabelTextColor(label(A.setwin, "Changes apply at once and are written to the server's config.toml.", 10, 386, 360, A.small), A.dim);
     place(button(A.setwin, "Set", settings_set), 464, 382, 86, 26);
     show_window(A.setwin);
     settings_reload();
@@ -1203,7 +1203,7 @@ static WMArray *drop_required(WMView *self, WMDragOperationType request, WMArray
  * chat view or its typing line shows a picture there. */
 static void drop_perform(WMView *self, WMArray *datas, WMArray *ops, WMPoint *where)
 {
-    (void)ops; (void)where;
+    (void)ops;
     WMData *data = WMGetArrayItemCount(datas) ? WMGetFromArray(datas, 0) : NULL;
     if (!data || !A.conn)
         return;
@@ -1218,6 +1218,17 @@ static void drop_perform(WMView *self, WMArray *datas, WMArray *ops, WMPoint *wh
         if (self == WMWidgetView(p->text) || self == WMWidgetView(p->in))
             pm = p;
     int sent = 0;
+    User *on = NULL;
+    if (self == WMWidgetView(A.users)) {        /* on someone's name: straight to them */
+        int row = WMGetListPosition(A.users) + where->y / (int)WMGetListItemHeight(A.users);
+        if (where->y >= 0 && row >= 0 && row < A.nu)
+            on = &A.u[row];
+        if (!on)
+            return;
+    }
+    uint32_t on_id = on ? on->id : 0;
+    char on_nick[100];
+    copy_str(on_nick, sizeof on_nick, on ? on->nick : "");
     while (bytes < end) {
         const char *nl = memchr(bytes, '\n', (size_t)(end - bytes));
         size_t len = nl ? (size_t)(nl - bytes) : (size_t)(end - bytes);
@@ -1225,8 +1236,15 @@ static void drop_perform(WMView *self, WMArray *datas, WMArray *ops, WMPoint *wh
         while (len && (bytes[len - 1] == '\r' || bytes[len - 1] == ' '))
             len--;
         if (len && bytes[0] != '#' && uri_to_path(bytes, len, path, sizeof path)) {
-            if (files)
+            if (on_id) {
+                if (!sent++)
+                    send_file_to(on_id, on_nick, path);
+                else
+                    alert("One file at a time, please: only the first one is being sent.");
+            } else if (files)
                 upload_path(path);
+            else if (pm && !looks_like_picture(path))
+                send_file(pm, path);
             else if (!looks_like_picture(path))
                 alert("Only pictures can be dropped into a chat. To share %s, drop it on the file list in the Files tab.", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
             else if (sent++)

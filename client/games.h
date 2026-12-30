@@ -44,4 +44,24 @@ int checkers_state(const Checkers *c, const char **why);
 void fleet_random(char board[101]);
 int fleet_valid(const char *board);
 int fleet_sunk(const char *board, const uint8_t *shot, int at);   /* the ship hit at `at` has no squares left */
+
+/* ---- Go, on 9 by 9 or 13 by 13 (anything up to 19). Points count from the
+ * top left. A move that would bring back an earlier position is not
+ * allowed. Two passes end the game, and the board is counted as it stands:
+ * stones and the points only one side can reach, 6.5 more for White. */
+typedef struct {
+    char at[361];                            /* 0, 'b' or 'w' */
+    int size, black, passes;                 /* black: Black is to move, and begins */
+    uint64_t seen[1024]; int nseen;
+} Go;
+void go_new(Go *g, int size);
+int go_play(Go *g, int at);                  /* 1 if it was legal and has been made */
+int go_pass(Go *g);                          /* 1 when that ended the game */
+void go_score(const Go *g, double *black, double *white);
+
+/* ---- Connect Four: seven columns, six rows, row 0 at the top. */
+typedef struct { char at[42]; int black, last; } Four;   /* black: whose move, and Black begins; last: the newest disc */
+void four_new(Four *f);
+int four_play(Four *f, int column);          /* 1 if there was room */
+int four_state(const Four *f, int line[4]);  /* G_WON: whoever moved last has four (their squares in line) */
 #endif

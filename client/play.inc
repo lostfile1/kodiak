@@ -76,8 +76,16 @@ static struct {
     int color, width;
     uint8_t stroke[2 + 4 * 512];                /* being drawn, as it will be sent */
     int len;
-    WMButton *wipe;
+    WMButton *wipe, *play;
+    WMLabel *say;
+    char word[60];                              /* drawing game: what we are to draw */
+    uint32_t drawer;                            /* whose turn it is, 0 when no game is on */
+    uint32_t groom;                             /* the room it is played in */
+    double ends;
+    int shown;
 } BD;
+
+static void guess_show(void);
 
 static unsigned long board_color(int i)
 {
@@ -133,6 +141,10 @@ static void board_mouse(void *data, int what, int x, int y)
     }
     if (!BD.len || !A.conn)
         return;
+    if (BD.drawer && BD.groom == BD.room && !(BD.drawer == A.myid && BD.word[0])) {
+        BD.len = 0;                             /* someone else's turn */
+        return;
+    }
     if (what < 2 && (BD.len == 2 || memcmp(BD.stroke + BD.len - 4, p, 4))) {
         memcpy(BD.stroke + BD.len, p, 4);
         BD.len += 4;
@@ -198,6 +210,8 @@ static void board_close(WMWidget *w, void *d)
 /* We are no longer in that room. */
 static void board_left(uint32_t room)
 {
+    if (BD.groom == room)
+        BD.drawer = 0;
     if (BD.win && BD.room == room)
         board_close(NULL, NULL);
 }
@@ -210,6 +224,84 @@ static void board_wipe(WMWidget *w, void *d)
     begin(T_DRAW_CLEAR);
     msg_u32(&rq, F_ROOM_ID, BD.room);
     submit(K_NONE, NULL, NULL, 0);
+}
+
+/* The line under the whiteboard: how the drawing game stands. */
+static void guess_show(void)
+{
+    char s[200] = "";
+    int left = (int)(BD.ends - now_s() + 0.5);
+    if (!BD.win)
+        return;
+    int here = BD.groom == BD.room && BD.drawer;
+    User *u = here ? find_user(BD.drawer) : NULL;
+    left = left < 0 ? 0 : left;
+    if (here && BD.drawer == A.myid && BD.word[0])
+        snprintf(s, sizeof s, "Draw this, without letters: %s   (%d s)", BD.word, left);
+    else if (here && left)
+        snprintf(s, sizeof s, "%.40s is drawing. Say what it is in the room.   (%d s)", u ? u->nick : "Someone", left);
+    WMSetLabelText(BD.say, s);
+    WMSetButtonText(BD.play, here ? "Stop" : "Play...");
+    Room *r = find_room(BD.room);
+    WMSetButtonEnabled(BD.wipe, r && (runs_room(r) || (here && BD.drawer == A.myid)));
+}
+
+static void guess_tick(void)
+{
+    int left = (int)(BD.ends - now_s());
+    if (BD.win && BD.drawer && left != BD.shown) {
+        BD.shown = left;
+        guess_show();
+    }
+}
+
+static void guess_button(WMWidget *w, void *d)
+{
+    (void)w; (void)d;
+    if (!need_conn())
+        return;
+    int on = BD.drawer && BD.groom == BD.room;
+    if (!on && WMRunAlertPanel(A.scr, BD.win, "Draw and Guess", "Everyone in the room draws in turn; the others type what they think it is in the room. Start a game?", "Start", "Cancel", NULL) != WAPRDefault)
+        return;
+    if (!BD.win || !A.conn)
+        return;
+    begin(T_GUESS);
+    msg_u32(&rq, F_ROOM_ID, BD.room);
+    if (on)
+        msg_u8(&rq, F_KIND, 0);
+    submit(K_NONE, NULL, NULL, 0);
+}
+
+static void got_guess(const Msg *m, uint32_t uid)
+{
+    uint32_t rid = 0, left = 0;
+    size_t l;
+    const uint8_t *k = msg_get(m, F_KIND, &l);
+    char *text = msg_dup_str(m, F_TEXT), *word = msg_dup_str(m, F_BODY), note[200];
+    int kind = k && l == 1 ? k[0] : 0;
+    msg_get_u32(m, F_ROOM_ID, &rid);
+    msg_get_u32(m, F_COUNT, &left);
+    text_clean(text, 0);
+    text_clean(word, 0);
+    Room *r = find_room(rid);
+    if (r) {
+        text_note(r->text, text);
+        BD.groom = rid;
+        BD.drawer = kind == 3 ? 0 : uid;
+        BD.ends = kind == 4 ? 0 : now_s() + (left > 600 ? 600 : left);
+        if (kind != 2)
+            BD.word[0] = 0;
+        if (kind == 1 && uid == A.myid && *word) {
+            copy_str(BD.word, sizeof BD.word, word);
+            snprintf(note, sizeof note, "Your turn. Draw this on the whiteboard: %.50s", word);
+            text_note(r->text, note);
+            show_board(r);
+            play_named("mention");
+        }
+        guess_show();
+    }
+    free(text);
+    free(word);
 }
 
 static void show_board(Room *r)
@@ -227,13 +319,17 @@ static void show_board(Room *r)
     BD.win = WMCreateWindowWithStyle(A.scr, "whiteboard", WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask);
     snprintf(title, sizeof title, "Whiteboard - %s", r->name);
     WMSetWindowTitle(BD.win, title);
-    WMResizeWidget(BD.win, BOARD_W + 16, BOARD_H + 50);
+    WMResizeWidget(BD.win, BOARD_W + 16, BOARD_H + 74);
     WMSetWindowCloseAction(BD.win, board_close, NULL);
     canvas_new(&BD.c, BD.win, 8, 8, BOARD_W, BOARD_H, board_mouse, NULL);
     canvas_new(&BD.pal, BD.win, 8, BOARD_H + 16, 350, 26, palette_mouse, NULL);
     BD.wipe = button(BD.win, "Wipe", board_wipe);
     place(BD.wipe, BOARD_W - 78, BOARD_H + 16, 86, 26);
     WMSetButtonEnabled(BD.wipe, runs_room(r));
+    BD.play = button(BD.win, "Play...", guess_button);
+    place(BD.play, BOARD_W - 170, BOARD_H + 16, 86, 26);
+    BD.say = label(BD.win, "", 8, BOARD_H + 48, BOARD_W, NULL);
+    guess_show();
     board_blank();
     show_window(BD.win);
     palette_draw();
@@ -293,8 +389,12 @@ static void got_wipe(const Msg *m, uint32_t uid)
     User *u = find_user(uid);
     if (!r)
         return;
-    snprintf(note, sizeof note, "%s wiped the whiteboard.", u ? u->nick : "Someone");
-    text_note(r->text, note);
+    uint32_t why = 0;
+    msg_get_u32(m, F_FLAGS, &why);
+    if (!why) {                                 /* 1: a turn of the drawing game begins or ends */
+        snprintf(note, sizeof note, "%s wiped the whiteboard.", u ? u->nick : "Someone");
+        text_note(r->text, note);
+    }
     if (BD.win && BD.room == rid) {
         BD.len = 0;
         board_blank();
@@ -304,9 +404,9 @@ static void got_wipe(const Msg *m, uint32_t uid)
 
 /* ------------------------------------------------------------ games */
 
-enum { GAME_CHESS, GAME_CHECKERS, GAME_SHIPS };
+enum { GAME_CHESS, GAME_CHECKERS, GAME_SHIPS, GAME_GO, GAME_FOUR, GAMES };
 enum { GS_OFFERED, GS_ASKED, GS_ON, GS_OVER };  /* we offered; they offered; playing; finished */
-static const char *GAME_NAME[3] = { "chess", "checkers", "Battleship" }, *GAME_WORD[3] = { "chess", "checkers", "ships" };
+static const char *GAME_NAME[GAMES] = { "chess", "checkers", "Battleship", "Go", "Connect Four" }, *GAME_WORD[GAMES] = { "chess", "checkers", "ships", "go", "four" };
 
 typedef struct Game {
     int kind, state, black;                     /* black: we play Black (in Battleship: they shoot first) */
@@ -315,6 +415,8 @@ typedef struct Game {
     char nick[100];
     Chess ch;
     Checkers ck;
+    Go go;
+    Four four;
     int sel, from, to;                          /* the square picked up; the last move */
     int my_draw, their_draw;
     /* Battleship */
@@ -353,7 +455,7 @@ static int my_turn(const Game *g)
         return 0;
     if (g->kind == GAME_SHIPS)
         return g->placed && g->their_promise[0] && !g->their_turn && g->waiting < 0;
-    return (g->kind == GAME_CHESS ? g->ch.black : g->ck.black) == g->black;
+    return (g->kind == GAME_CHESS ? g->ch.black : g->kind == GAME_GO ? g->go.black : g->kind == GAME_FOUR ? g->four.black : g->ck.black) == g->black;
 }
 
 /* A piece as rows of 16; each square of it is drawn two pixels wide. */
@@ -432,6 +534,47 @@ static void board_game_draw(Game *g)
     }
 }
 
+#define FCELL 48
+#define GOCELL(g) ((g)->go.size > 9 ? 26 : 36)
+
+static void go_draw(Game *g)
+{
+    int n = g->go.size, c = GOCELL(g), h = c / 2;
+    box(&g->c, px(0xdc, 0xb4, 0x68), 0, 0, g->c.w, g->c.h);
+    for (int i = 0; i < n; i++) {
+        box(&g->c, px(0x50, 0x3c, 0x1c), h, h + i * c, (n - 1) * c + 1, 1);
+        box(&g->c, px(0x50, 0x3c, 0x1c), h + i * c, h, 1, (n - 1) * c + 1);
+    }
+    for (int k = 0; k < 5; k++) {               /* the marked points */
+        int e = n > 9 ? 3 : 2, x = k == 4 ? n / 2 : k & 1 ? n - 1 - e : e, y = k == 4 ? n / 2 : k & 2 ? n - 1 - e : e;
+        disc(&g->c, px(0x50, 0x3c, 0x1c), h + x * c - 3, h + y * c - 3, 6);
+    }
+    for (int i = 0; i < n * n; i++) {
+        int x = i % n * c, y = i / n * c, black = g->go.at[i] == 'b';
+        if (!g->go.at[i])
+            continue;
+        disc(&g->c, px(0x38, 0x2c, 0x18), x + 1, y + 1, c - 2);
+        disc(&g->c, black ? px(0x26, 0x26, 0x2c) : px(0xf4, 0xf2, 0xec), x + 2, y + 2, c - 4);
+        if (i == g->to)
+            disc(&g->c, black ? px(0xe8, 0xe8, 0xe8) : px(0x40, 0x40, 0x48), x + h - 3, y + h - 3, 6);
+    }
+}
+
+static void four_draw(Game *g)
+{
+    int line[4], won = four_state(&g->four, line) == G_WON;
+    box(&g->c, px(0x2c, 0x54, 0xa4), 0, 0, g->c.w, g->c.h);
+    for (int i = 0; i < 42; i++) {
+        int x = i % 7 * FCELL, y = i / 7 * FCELL, in = 0;
+        for (int k = 0; won && k < 4; k++)
+            in |= line[k] == i;
+        disc(&g->c, in ? px(0xff, 0xff, 0xff) : px(0x1c, 0x38, 0x74), x + 3, y + 3, FCELL - 6);
+        disc(&g->c, !g->four.at[i] ? px(0x8c, 0xa4, 0xcc) : g->four.at[i] == 'b' ? px(0xd8, 0x3c, 0x34) : px(0xf0, 0xcc, 0x3c), x + 6, y + 6, FCELL - 12);
+        if (i == g->four.last && !won)
+            disc(&g->c, px(0x40, 0x30, 0x20), x + FCELL / 2 - 3, y + FCELL / 2 - 3, 6);
+    }
+}
+
 static void ships_draw(Game *g)
 {
     box(&g->c, px(0xae, 0xaa, 0xae), 0, 0, g->c.w, g->c.h);
@@ -458,6 +601,10 @@ static void game_show(Game *g)
         return;
     if (g->kind == GAME_SHIPS)
         ships_draw(g);
+    else if (g->kind == GAME_GO)
+        go_draw(g);
+    else if (g->kind == GAME_FOUR)
+        four_draw(g);
     else
         board_game_draw(g);
     canvas_show(&g->c);
@@ -470,9 +617,11 @@ static void game_show(Game *g)
     else if (g->kind == GAME_SHIPS && !g->their_promise[0])
         snprintf(s, sizeof s, "%.60s is placing their fleet.", g->nick);
     else {
-        const char *extra = g->kind == GAME_CHESS && chess_check(&g->ch) ? "  Check!" : g->their_draw ? "  They offer a draw." : g->my_draw ? "  You offered a draw." : "";
+        const char *extra = g->kind == GAME_CHESS && chess_check(&g->ch) ? "  Check!" : g->their_draw ? "  They offer a draw." : g->my_draw ? "  You offered a draw."
+                          : g->kind == GAME_GO && g->go.passes ? (my_turn(g) ? "  They passed: pass too to end and count." : "  You passed.") : "";
+        const char *side = g->kind == GAME_GO ? (g->black ? " (Black)" : " (White)") : g->kind == GAME_FOUR ? (g->black ? " (red)" : " (yellow)") : "";
         if (my_turn(g))
-            snprintf(s, sizeof s, "Your move.%s", extra);
+            snprintf(s, sizeof s, "Your move%s.%s", side, extra);
         else
             snprintf(s, sizeof s, "%.60s's move.%s", g->nick, extra);
     }
@@ -481,6 +630,10 @@ static void game_show(Game *g)
         WMSetButtonText(g->b1, "Shuffle");
         WMSetButtonText(g->b2, g->placed || g->state == GS_OVER ? "Give Up" : "Ready");
         WMSetButtonEnabled(g->b1, g->state == GS_ON && !g->placed);
+    } else if (g->kind == GAME_GO) {
+        WMSetButtonText(g->b1, "Pass");
+        WMSetButtonText(g->b2, "Give Up");
+        WMSetButtonEnabled(g->b1, my_turn(g));
     } else {
         WMSetButtonText(g->b1, g->their_draw ? "Accept Draw" : "Offer Draw");
         WMSetButtonText(g->b2, "Give Up");
@@ -514,6 +667,22 @@ static void game_over(Game *g, const char *fmt, ...)
 static void game_judge(Game *g, int mover)
 {
     const char *why = "";
+    if (g->kind == GAME_GO) {
+        double b, w;
+        if (g->go.passes < 2)
+            return;
+        go_score(&g->go, &b, &w);
+        game_over(g, "%s: Black has %g points, White %g.", (b > w) == g->black ? "You won" : "You lost", b, w);
+        return;
+    }
+    if (g->kind == GAME_FOUR) {
+        int fs = four_state(&g->four, NULL);
+        if (fs == G_WON)
+            game_over(g, mover ? "You won: four in a row." : "You lost: they have four in a row.");
+        else if (fs == G_DRAWN)
+            game_over(g, "A draw: the board is full.");
+        return;
+    }
     int st = g->kind == GAME_CHESS ? chess_state(&g->ch, &why) : checkers_state(&g->ck, &why);
     if (st == G_WON)
         game_over(g, "%s: %s.", mover ? "You won" : "You lost", why);
@@ -545,6 +714,17 @@ static void game_mouse(void *data, int what, int x, int y)
         g->shot_them[at] = 1;
         g->waiting = at;
         game_send(g, "shot %d", at);
+        game_show(g);
+        return;
+    }
+    if (g->kind == GAME_GO || g->kind == GAME_FOUR) {
+        int go = g->kind == GAME_GO, n = go ? g->go.size : 7, c = go ? GOCELL(g) : FCELL, col = x / c, at = go ? y / c * n + col : col;
+        if (x < 0 || y < 0 || col >= n || (go && y / c >= n) || !(go ? go_play(&g->go, at) : four_play(&g->four, at)))
+            return;                             /* not a legal move: nothing happens */
+        g->to = go ? at : g->four.last;
+        g->my_draw = g->their_draw = 0;
+        game_send(g, "put %d", at);
+        game_judge(g, 1);
         game_show(g);
         return;
     }
@@ -625,6 +805,16 @@ static void game_b1(WMWidget *w, void *d)
         game_show(g);
         return;
     }
+    if (g->kind == GAME_GO) {
+        if (!my_turn(g))
+            return;
+        go_pass(&g->go);
+        g->to = -1;
+        game_send(g, "pass");
+        game_judge(g, 1);
+        game_show(g);
+        return;
+    }
     game_send(g, "draw");
     g->my_draw = 1;
     if (g->their_draw)
@@ -673,6 +863,12 @@ static void game_open(Game *g)
 {
     char title[160];
     int ships = g->kind == GAME_SHIPS, w = ships ? 20 * CELL + 20 : 8 * SQ, h = ships ? 10 * CELL + 18 : 8 * SQ;
+    if (g->kind == GAME_GO)
+        w = h = g->go.size * GOCELL(g);
+    if (g->kind == GAME_FOUR) {
+        w = 7 * FCELL;
+        h = 6 * FCELL;
+    }
     g->win = WMCreateWindowWithStyle(A.scr, "game", WMTitledWindowMask | WMClosableWindowMask | WMMiniaturizableWindowMask);
     snprintf(title, sizeof title, "%c%s - %s", toupper((unsigned char)GAME_NAME[g->kind][0]), GAME_NAME[g->kind] + 1, g->nick);
     WMSetWindowTitle(g->win, title);
@@ -700,6 +896,8 @@ static Game *game_new(int kind, uint32_t uid, const char *nick, const char *id)
     g->sel = g->from = g->to = g->waiting = -1;
     chess_new(&g->ch);
     checkers_new(&g->ck);
+    go_new(&g->go, 9);
+    four_new(&g->four);
     fleet_random(g->mine);
     g->next = games;
     games = g;
@@ -756,12 +954,23 @@ static void game_offer(PM *p, int kind)
         game_answer(p, 1);
         return;
     }
+    int size = 9;
+    if (kind == GAME_GO) {
+        int a = WMRunAlertPanel(A.scr, p->win, "Go", "How large a board? 9 by 9 takes about a quarter of an hour, 13 by 13 half an hour or more.", "9 by 9", "13 by 13", "Cancel");
+        if (a == WAPROther || !p->uid || !A.conn)
+            return;
+        size = a == WAPRAlternate ? 13 : 9;
+    }
     if (RAND_bytes(r, 5) != 1)
         return;
     snprintf(id, sizeof id, "%02x%02x%02x%02x", r[0], r[1], r[2], r[3]);
     Game *g = game_new(kind, p->uid, p->nick, id);
     g->black = r[4] & 1;                        /* chance decides who has which side */
-    game_send(g, "invite %s", g->black ? "white" : "black");     /* the side offered to them */
+    if (kind == GAME_GO) {
+        go_new(&g->go, size);
+        game_send(g, "invite %s %d", g->black ? "white" : "black", size);
+    } else
+        game_send(g, "invite %s", g->black ? "white" : "black");     /* the side offered to them */
     snprintf(note, sizeof note, "You invited %.60s to a game of %s.", p->nick, GAME_NAME[kind]);
     text_note(p->text, note);
     game_open(g);
@@ -777,7 +986,7 @@ static void got_game(const Msg *m, uint32_t uid)
     int kind = -1, n = sscanf(text, "%15s %11s %15s %139s %39s", word, id, verb, arg, arg2);
     Game *g = NULL;
     if (n >= 3 && !ignored_id(uid) && !is_ignored(nick))
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < GAMES; i++)
             if (!strcmp(word, GAME_WORD[i]))
                 kind = i;
     if (kind < 0)
@@ -795,6 +1004,8 @@ static void got_game(const Msg *m, uint32_t uid)
         g = game_new(kind, uid, nick, id);
         g->state = GS_ASKED;
         g->black = !strcmp(arg, "black");
+        if (kind == GAME_GO)
+            go_new(&g->go, atoi(arg2) == 13 ? 13 : 9);
         snprintf(note, sizeof note, "%.60s invites you to a game of %s. Type /accept to play or /decline.", nick, GAME_NAME[kind]);
         text_note(p->text, note);
         chat_note("%s invites you to a game of %s. Double-click their name to answer.", nick, GAME_NAME[kind]);
@@ -832,12 +1043,29 @@ static void got_game(const Msg *m, uint32_t uid)
         game_show(g);
     } else if (g->state != GS_ON)
         goto out;
-    else if (!strcmp(verb, "draw") && kind != GAME_SHIPS) {
+    else if (!strcmp(verb, "draw") && kind != GAME_SHIPS && kind != GAME_GO) {
         g->their_draw = 1;
         if (g->my_draw)
             game_over(g, "A draw, by agreement.");
         game_show(g);
-    } else if (!strcmp(verb, "move") && kind != GAME_SHIPS) {
+    } else if ((!strcmp(verb, "put") || !strcmp(verb, "pass")) && (kind == GAME_GO || kind == GAME_FOUR)) {
+        int pass = verb[1] == 'a' && kind == GAME_GO, ok = !my_turn(g) && (pass || (verb[1] == 'u' && isdigit((unsigned char)arg[0])));
+        if (ok && pass)
+            go_pass(&g->go);
+        else if (ok)
+            ok = kind == GAME_GO ? go_play(&g->go, atoi(arg)) : four_play(&g->four, atoi(arg));
+        if (!ok) {
+            game_send(g, "resign");
+            game_over(g, "Stopped: their program sent a move that is not allowed.");
+            goto out;
+        }
+        g->to = pass ? -1 : kind == GAME_GO ? atoi(arg) : g->four.last;
+        g->my_draw = g->their_draw = 0;
+        game_judge(g, 0);
+        game_show(g);
+        if (g->win && focus_window() != WMWidgetXID(g->win))
+            set_urgent(g->win, 1);
+    } else if (!strcmp(verb, "move") && (kind == GAME_CHESS || kind == GAME_CHECKERS)) {
         int from = strlen(arg) >= 4 ? sq_from(arg) : -1, to = from >= 0 ? sq_from(arg + 2) : -1;
         int ok = !my_turn(g) && from >= 0 && to >= 0
               && (kind == GAME_CHESS ? chess_play(&g->ch, from, to, arg[4]) : checkers_play(&g->ck, from, to));

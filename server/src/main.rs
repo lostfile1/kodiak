@@ -1214,10 +1214,10 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 ev = ev.u64(F_REPLY_TO, line.reply_to).str(F_QUOTE, &line.quote);
             }
             if let Some(sound) = m.get_str(F_NAME) {
-                // one of the server's sounds, at most every five seconds per person
+                // one of the server's sounds; in the main chat at most every five seconds per person
                 let known = g.assets.contains_key(&(KIND_SOUND, sound.to_string()));
                 if let Some(s) = g.users.get_mut(&id) {
-                    if known && s.last_sound.map(|t| t.elapsed() > Duration::from_secs(5)).unwrap_or(true) {
+                    if known && s.last_sound.map(|t| t.elapsed() > Duration::from_secs(if room == 0 { 5 } else { 2 })).unwrap_or(true) {
                         s.last_sound = Some(Instant::now());
                         ev = ev.str(F_NAME, sound);
                     }

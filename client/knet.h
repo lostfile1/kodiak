@@ -130,6 +130,11 @@ typedef struct Xfer {
     char name[256];
     char remote_dir[1024];
     char remote[1300];       /* full remote path, for queued downloads */
+    int told;                /* the end of it has been dealt with */
+    uint32_t to;             /* whom it is for or from */
+    char to_login[64];
+    char copy_root[2048];    /* part of a folder kept as a copy; its date on the server */
+    uint64_t mtime;
     int sealed;              /* for one person: encrypted here, with this key */
     uint8_t key[32], drop[16];
     int asked;               /* a ticket has been requested from the server */
@@ -144,7 +149,7 @@ typedef struct Xfer {
 } Xfer;
 /* A sealed file is a row of 64 KiB pieces, each with 16 bytes of its own to
  * show that nobody touched it, moved it or cut the end off. */
-enum { PIECE = 65536, PIECE_TAG = 16 };
+enum { SEAL_PIECE = 65536, SEAL_TAG = 16 };
 uint64_t sealed_size(uint64_t plain);
 int piece_crypt(int seal, const uint8_t key[32], uint64_t n, int last, const uint8_t *in, int len, uint8_t *out);   /* bytes written, -1 if it was altered */
 void xfer_start(Xfer *x);

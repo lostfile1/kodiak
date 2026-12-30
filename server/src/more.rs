@@ -342,7 +342,7 @@ fn turn_over(g: &mut Inner, room: u32, why: &str) {
     x.pause = true;
     x.ends = Instant::now() + Duration::from_secs(6);
     let text = format!("{why} It was \"{}\".", x.word);
-    tell(g, room, 2, &text);
+    tell(g, room, 4, &text);
 }
 
 /// Something was said in a room where the game is on. Some(true): it was the
