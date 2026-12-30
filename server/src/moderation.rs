@@ -90,7 +90,7 @@ pub fn in_charge(st: &State, g: &Inner, id: u32, perms: u32, login: &str, room: 
 pub fn room_info(st: &State, g: &Inner, room: u32) -> Msg {
     let r = &g.rooms[&room];
     let owner = r.members.iter().find(|u| g.users.get(u).map(|s| st.person(&s.login, **u) == r.owner).unwrap_or(false));
-    Msg::new(E_ROOM_INFO, 0).u32(F_ROOM_ID, room).u32(F_USER_ID, owner.copied().unwrap_or(0)).u32(F_COUNT, r.slow)
+    Msg::new(E_ROOM_INFO, 0).u32(F_ROOM_ID, room).u32(F_USER_ID, owner.copied().unwrap_or(0)).u32(F_COUNT, r.slow).u32(F_FLAGS, if r.keep { FL_KEEP } else { 0 })
 }
 
 /// Someone left a room. If it was a guest who ran it they cannot come back
@@ -111,7 +111,7 @@ pub fn pass_on(g: &mut Inner, room: u32, gone: u32) {
 }
 
 /// Colour, width, then points inside the board.
-fn valid_stroke(b: &[u8]) -> bool {
+pub fn valid_stroke(b: &[u8]) -> bool {
     b.len() >= 6 && b.len() <= 2 + 4 * 512 && (b.len() - 2).is_multiple_of(4) && b[0] < 8 && (1..=20).contains(&b[1])
         && b[2..].chunks(4).all(|p| u16::from_be_bytes([p[0], p[1]]) < BOARD_W && u16::from_be_bytes([p[2], p[3]]) < BOARD_H)
 }
@@ -156,7 +156,7 @@ pub fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str,
             return Some(Err((ERR_DENIED, why)));
         }
     }
-    let heard = matches!(m.ty, T_CHAT_SEND | T_CHAT_EDIT | T_PM_SEND | T_PICTURE | T_POLL_CREATE | T_ROOM_TOPIC | T_SET_NICK | T_GAME);
+    let heard = matches!(m.ty, T_CHAT_SEND | T_CHAT_EDIT | T_PM_SEND | T_PICTURE | T_POLL_CREATE | T_ROOM_TOPIC | T_SET_NICK | T_GAME | T_DROP_PUT | T_GUESS);
     if heard && perms & P_KICK == 0 && flooding(&mut st.inner.lock().unwrap(), id) {
         return Some(Err((ERR_DENIED, "Too fast: that was not sent. Wait a few seconds.".into())));
     }
@@ -183,6 +183,9 @@ fn answer(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: &M
             let text = censor(&st.cfg().blocked_words, &clean_line(m.get_str(F_TEXT).unwrap_or(""), 2000));
             if edit && text.is_empty() {
                 return bad("Empty message.");
+            }
+            if edit && more::gives_away(g, room, &text) {
+                return bad("That would give the answer away.");
             }
             let runs = room != 0 && in_charge(st, g, id, perms, login, room).is_ok();
             let (lines, members) = match room {
@@ -263,7 +266,17 @@ fn answer(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: &M
         }
 
         T_ROOM_SET => {
+            if let (Some(0), true) = (m.get_u32(F_FLAGS), can(P_KICK)) {
+                // a moderator can let go of a room without being able to enter it
+                more::keep_room(g, room, false)?;
+                if !g.rooms.get(&room).map(|r| r.members.contains(&id)).unwrap_or(false) {
+                    return Ok(ok);
+                }
+            }
             in_charge(st, g, id, perms, login, room)?;
+            if let Some(f) = m.get_u32(F_FLAGS) {
+                more::keep_room(g, room, f & FL_KEEP != 0)?;
+            }
             let r = g.rooms.get_mut(&room).unwrap();
             if let Some(pw) = m.get_str(F_PASSWORD) {
                 r.password = (!pw.is_empty()).then(|| pw.chars().take(64).collect());
@@ -283,6 +296,9 @@ fn answer(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: &M
                 return Err((ERR_NOT_FOUND, "That person is not in the room.".into()));
             };
             if m.ty == T_ROOM_OWNER {
+                if s.login.is_empty() && g.rooms[&room].keep {
+                    return bad("A permanent room can only be run by someone with an account.");
+                }
                 let owner = st.person(&s.login, who);
                 g.rooms.get_mut(&room).unwrap().owner = owner;
                 State::send_to(g, &room_info(st, g, room), &g.rooms[&room].members);
@@ -318,6 +334,9 @@ fn answer(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: &M
             let Some(r) = g.rooms.get_mut(&room).filter(|r| r.members.contains(&id)) else {
                 return Err((ERR_DENIED, "You are not in that room.".into()));
             };
+            if r.guess.as_ref().map(|x| !x.may_draw(id)).unwrap_or(false) {
+                return bad("Only whoever's turn it is can draw while the game is on.");
+            }
             r.board_bytes += stroke.len();
             r.board.push_back(Arc::new(stroke.to_vec()));
             while r.board.len() > 4000 || r.board_bytes > 512 * 1024 {
@@ -340,7 +359,9 @@ fn answer(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: &M
         },
 
         T_DRAW_CLEAR => {
-            in_charge(st, g, id, perms, login, room)?;
+            if !g.rooms.get(&room).and_then(|r| r.guess.as_ref()).map(|x| x.may_draw(id)).unwrap_or(false) {
+                in_charge(st, g, id, perms, login, room)?;
+            }
             let r = g.rooms.get_mut(&room).unwrap();
             r.board.clear();
             r.board_bytes = 0;

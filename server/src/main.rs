@@ -2,6 +2,7 @@
 //! threaded news board over TLS 1.3 with a pinned self-signed certificate.
 mod backup;
 mod moderation;
+mod more;
 mod proto;
 mod sounds;
 mod udp;
@@ -14,7 +15,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -87,6 +88,10 @@ struct Config {
     blocked_words: String,
     /// Offer voice over UDP on the same port number (less delay on poor links).
     udp_voice: bool,
+    /// Largest file one person may send to another, in megabytes (0 = none).
+    drop_mb: u64,
+    /// How many daily backups to keep in the backups folder (0 = make none).
+    backup_keep: u32,
     /// Port of the built-in browser client (0 = off).
     web_port: u16,
     /// Certificate and key (PEM files) for the browser client; empty to use the server's own.
@@ -156,6 +161,22 @@ struct Mail {
     from: String,
     time: u64,
     text: String,
+    /// A private message (0.8) rather than a note left for a member.
+    #[serde(default)]
+    pm: bool,
+    /// The sender's name and key at the time.
+    #[serde(default)]
+    nick: String,
+    #[serde(default)]
+    key: String,
+    /// The encrypted message, in hex, and the key it was encrypted for.
+    #[serde(default)]
+    sealed: String,
+    #[serde(default)]
+    to_key: String,
+    /// It carries a file.
+    #[serde(default)]
+    file: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -203,6 +224,8 @@ impl Default for Config {
             slow_seconds: 0,
             blocked_words: String::new(),
             udp_voice: true,
+            drop_mb: 200,
+            backup_keep: 7,
             web_port: 0,
             web_cert: String::new(),
             web_key: String::new(),
@@ -223,6 +246,10 @@ struct Account {
     /// Keys that can log in to this account instead of the password.
     #[serde(default)]
     keys: Vec<LoginKey>,
+    /// The key private messages to them are encrypted for, in hex: the one
+    /// their program had the last time they were here.
+    #[serde(default)]
+    pubkey: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -326,6 +353,17 @@ struct Room {
     /// Whiteboard strokes, oldest first, and their total size.
     board: VecDeque<Arc<Vec<u8>>>,
     board_bytes: usize,
+    /// Stays when everyone has left, and through restarts.
+    keep: bool,
+    /// The drawing game, while one is going on.
+    guess: Option<more::Guess>,
+}
+
+impl Room {
+    fn empty() -> Room {
+        Room { name: String::new(), members: Vec::new(), password: None, topic: String::new(), history: VecDeque::new(), music: None, music_seen: Instant::now(), poll: None,
+            owner: String::new(), slow: 0, out: HashMap::new(), board: VecDeque::new(), board_bytes: 0, keep: false, guess: None }
+    }
 }
 
 fn asset_blob(kind: u8, name: &str, time: u64) -> Vec<u8> {
@@ -422,6 +460,12 @@ struct Inner {
     mutes: HashMap<(u32, String), Instant>,
     /// UDP voice: packet id -> user.
     udp_ids: HashMap<u64, u32>,
+    invites: HashMap<String, more::Invite>,
+    /// Files waiting for one person.
+    drops: HashMap<[u8; 16], more::Parcel>,
+    /// Permanent rooms have changed since they were saved; save them now.
+    rooms_dirty: bool,
+    rooms_now: bool,
 }
 
 struct State {
@@ -567,7 +611,7 @@ impl State {
         if r.members.len() == before {
             return;
         }
-        if r.members.is_empty() {
+        if r.members.is_empty() && !r.keep {
             inner.rooms.remove(&room);
             State::broadcast(inner, &Msg::new(E_ROOM_CLOSED, 0).u32(F_ROOM_ID, room), None, 0);
         } else {
@@ -677,7 +721,9 @@ fn is_banned(g: &Inner, ip: IpAddr, login: &str) -> bool {
 /// Create an account for whoever asks, if the server allows that.
 async fn register(st: &Arc<State>, addr: SocketAddr, m: &Msg) -> Msg {
     let fail = |code: u16, text: &str| error(m.txn, code, text);
+    let invite = m.get_str(F_INVITE).filter(|c| !c.trim().is_empty()).unwrap_or("").to_string();
     let open = match st.cfg().registration.as_str() {
+        _ if !invite.is_empty() => true,
         "open" => true,
         "approval" => false,
         _ => return fail(ERR_DENIED, "This server does not let you create your own account. Ask its administrator."),
@@ -698,6 +744,9 @@ async fn register(st: &Arc<State>, addr: SocketAddr, m: &Msg) -> Msg {
         if g.accounts.contains_key(&name) {
             return fail(ERR_EXISTS, "That login name is taken.");
         }
+        if !invite.is_empty() && !more::use_invite(&mut g, &invite, false) {
+            return fail(ERR_DENIED, "That invite is not valid any more. Ask for a new one.");
+        }
         g.regs.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(3600));
         let e = g.regs.entry(addr.ip()).or_insert((0, Instant::now()));
         if e.0 >= 3 {
@@ -713,9 +762,15 @@ async fn register(st: &Arc<State>, addr: SocketAddr, m: &Msg) -> Msg {
     if g.accounts.contains_key(&name) || g.accounts.len() >= 5000 {
         return fail(ERR_EXISTS, "That login name is taken.");
     }
-    g.accounts.insert(name.clone(), Account { hash, perms: P_USER, pending: !open, about: String::new(), keys: Vec::new() });
+    if !invite.is_empty() {
+        if !more::use_invite(&mut g, &invite, true) {
+            return fail(ERR_DENIED, "That invite is not valid any more. Ask for a new one.");
+        }
+        st.save_json("invites.json", &g.invites);
+    }
+    g.accounts.insert(name.clone(), Account { hash, perms: P_USER, pending: !open, about: String::new(), keys: Vec::new(), pubkey: String::new() });
     st.save_json("accounts.json", &g.accounts);
-    st.log(&mut g, format!("{name} registered from {}{}", addr.ip(), if open { "" } else { " (waiting for approval)" }));
+    st.log(&mut g, format!("{name} registered from {}{}", addr.ip(), if !invite.is_empty() { " with an invite" } else if open { "" } else { " (waiting for approval)" }));
     Msg::new(T_REGISTER | T_OK, m.txn).str(F_TEXT, if open {
         "Your account is ready. You can log in now."
     } else {
@@ -848,13 +903,14 @@ async fn session<S: Stream>(mut tls: S, addr: SocketAddr, binding: Option<[u8; 3
     if !login.is_empty() {
         // messages left while this account was away
         let mut g = st.inner.lock().unwrap();
-        if let Some(list) = g.mail.remove(&login) {
-            for mail in list {
-                let ev = Msg::new(E_MAIL, 0).str(F_AUTHOR, &mail.from).str(F_TEXT, &mail.text).u64(F_TIME, mail.time);
-                let _ = tx.try_send(Arc::new(ev.encode()));
+        let key = g.users.get(&id).and_then(|s| s.pubkey.as_deref().map(hex));
+        if let (Some(k), Some(a)) = (key, g.accounts.get_mut(&login)) {
+            if a.pubkey != k {
+                a.pubkey = k;
+                st.save_json("accounts.json", &g.accounts);
             }
-            st.save_json("mail.json", &g.mail);
         }
+        more::deliver(&st, &mut g, &login, id);
     }
 
     let (mut rd, mut wr) = tokio::io::split(tls);
@@ -919,6 +975,9 @@ async fn session<S: Stream>(mut tls: S, addr: SocketAddr, binding: Option<[u8; 3
         };
         // who runs a room, and how slow it is, follow the answer to joining it
         let joined = if frame.ty == T_ROOM_JOIN && reply.ty != T_ERROR { frame.get_u32(F_ROOM_ID) } else { None };
+        if reply.ty != T_ERROR && matches!(frame.ty, T_CHAT_SEND | T_CHAT_EDIT | T_CHAT_DELETE | T_ROOM_TOPIC | T_ROOM_SET | T_ROOM_OWNER | T_DRAW | T_DRAW_CLEAR) && frame.get_u32(F_ROOM_ID).unwrap_or(0) != 0 {
+            st.inner.lock().unwrap().rooms_dirty = true;
+        }
         if tx.send(Arc::new(reply.encode())).await.is_err() {
             break;
         }
@@ -1034,6 +1093,9 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
     if let Some(r) = moderation::dispatch(st, id, perms, author, login, m) {
         return r;
     }
+    if let Some(r) = more::dispatch(st, id, perms, login, m) {
+        return r;
+    }
     match m.ty {
         T_PING => Ok(ok),
 
@@ -1128,6 +1190,11 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 return Err((ERR_DENIED, "You are not in that room.".into()));
             }
             moderation::slow(st, &mut g, id, perms, login, room)?;
+            match more::guessed(&mut g, id, room, &text) {
+                Some(true) => return Ok(ok), // told to the room as a point, not as the answer
+                Some(false) => return bad("That would give the answer away."),
+                None => {}
+            }
             if let Some(s) = g.users.get_mut(&id) {
                 s.last_active = Instant::now();
             }
@@ -1209,6 +1276,9 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             let topic = moderation::censor(&st.cfg().blocked_words, &clean_line(m.get_str(F_TEXT).unwrap_or(""), 120));
             let mut g = st.inner.lock().unwrap();
             moderation::in_charge(st, &g, id, perms, login, rid)?;
+            if more::gives_away(&g, rid, &topic) {
+                return bad("That would give the answer away.");
+            }
             let nick = g.users.get(&id).map(|s| s.nick.clone()).unwrap_or_default();
             match g.rooms.get_mut(&rid) {
                 Some(r) if r.members.contains(&id) => r.topic = topic.clone(),
@@ -1348,7 +1418,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                 if boxed.len() >= 50 {
                     return Err((ERR_FULL, "Their message box is full.".into()));
                 }
-                boxed.push(Mail { from: login.to_string(), time: now(), text });
+                boxed.push(Mail { from: login.to_string(), time: now(), text, pm: false, nick: String::new(), key: String::new(), sealed: String::new(), to_key: String::new(), file: false });
                 st.save_json("mail.json", &g.mail);
             }
             Ok(ok)
@@ -1404,8 +1474,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             g.next_room += 1;
             let rid = g.next_room;
             let password = m.get_str(F_PASSWORD).filter(|p| !p.is_empty()).map(|p| p.chars().take(64).collect::<String>());
-            let room = Room { name, members: vec![id], password, topic: String::new(), history: VecDeque::new(), music: None, music_seen: Instant::now(), poll: None,
-                owner: st.person(login, id), slow: 0, out: HashMap::new(), board: VecDeque::new(), board_bytes: 0 };
+            let room = Room { name, members: vec![id], password, owner: st.person(login, id), ..Room::empty() };
             State::broadcast(&g, &Msg::new(E_ROOM_CHANGE, 0).bytes(F_ROOM, room_blob(rid, &room)), None, 0);
             g.rooms.insert(rid, room);
             Ok(ok.u32(F_ROOM_ID, rid))
@@ -1523,7 +1592,7 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
                     if g.accounts.len() >= 5000 {
                         return Err((ERR_FULL, "There are too many accounts.".into()));
                     }
-                    g.accounts.insert(name.clone(), Account { hash: h, perms: perms.unwrap_or(P_USER), pending: false, about: String::new(), keys: Vec::new() });
+                    g.accounts.insert(name.clone(), Account { hash: h, perms: perms.unwrap_or(P_USER), pending: false, about: String::new(), keys: Vec::new(), pubkey: String::new() });
                 }
             }
             st.save_json("accounts.json", &g.accounts);
@@ -1552,7 +1621,10 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             if g.accounts.remove(&name).is_none() {
                 return Err((ERR_NOT_FOUND, "There is no such account.".into()));
             }
-            g.mail.remove(&name);
+            if g.mail.remove(&name).is_some() {
+                st.save_json("mail.json", &g.mail);
+            }
+            more::forget(&mut g, &name);
             st.save_json("accounts.json", &g.accounts);
             for s in g.users.values().filter(|s| s.login == name) {
                 let _ = s.tx.try_send(Arc::new(Msg::new(E_KICKED, 0).str(F_TEXT, "Your account was deleted.").encode()));
@@ -1570,7 +1642,6 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             if !can(P_PM) {
                 return deny("send private messages");
             }
-            let to = m.get_u32(F_USER_ID).ok_or((ERR_BAD_REQUEST, "Missing user.".to_string()))?;
             // An encrypted message is passed on as it is; the server cannot
             // read it and does not try.
             let sealed = m.get(F_SEALED).filter(|b| (60..=20000).contains(&b.len())).map(|b| b.to_vec());
@@ -1578,6 +1649,10 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             if sealed.is_none() && text.trim().is_empty() {
                 return bad("Empty message.");
             }
+            if let Some(name) = m.get_str(F_LOGIN) {
+                return more::pm_to_member(st, id, login, name, m, sealed, text);
+            }
+            let to = m.get_u32(F_USER_ID).ok_or((ERR_BAD_REQUEST, "Missing user.".to_string()))?;
             let mut g = st.inner.lock().unwrap();
             if let Some(s) = g.users.get_mut(&id) {
                 s.last_active = Instant::now();
@@ -1593,6 +1668,12 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             };
             if let Some(k) = g.users.get(&id).and_then(|s| s.pubkey.as_ref()) {
                 ev = ev.bytes(F_PUBKEY, k.clone());
+            }
+            if m.get(F_KIND) == Some(&[1]) {
+                ev = ev.u8(F_KIND, 1); // it carries a file
+            }
+            if !login.is_empty() && !dest.login.is_empty() {
+                ev = ev.str(F_AUTHOR, login); // so that it can be answered after they have left
             }
             if dest.tx.try_send(Arc::new(ev.encode())).is_err() {
                 dest.kick.notify_one();
@@ -2074,6 +2155,9 @@ fn dispatch(st: &Arc<State>, id: u32, perms: u32, author: &str, login: &str, m: 
             if let Some(k) = &s.pubkey {
                 r = r.bytes(F_PUBKEY, k.clone());
             }
+            if !login.is_empty() && !s.login.is_empty() {
+                r = r.str(F_AUTHOR, &s.login); // members can see each other's names anyway
+            }
             if can(P_KICK) || can(P_ACCOUNTS) {
                 r = r.str(F_LOGIN, &s.login).str(F_HOST, &s.ip.to_string());
             }
@@ -2363,6 +2447,8 @@ fn settings(c: &Config) -> Vec<(&'static str, String, &'static str, &'static str
         ("slow_seconds", c.slow_seconds.to_string(), "number", "Slow mode: seconds between lines from one person in the main chat (0 = off)."),
         ("blocked_words", c.blocked_words.clone(), "text", "Words starred out in chat, separated by commas. word* also catches longer ones."),
         ("udp_voice", yn(c.udp_voice), "yesno", "Offer voice over UDP, for less delay on poor connections."),
+        ("drop_mb", c.drop_mb.to_string(), "number", "Largest file one person may send straight to another, in MB (0 = none)."),
+        ("backup_keep", c.backup_keep.to_string(), "number", "Daily backups to keep on the server (0 = make none)."),
     ]
 }
 
@@ -2401,6 +2487,8 @@ fn set_setting(c: &mut Config, key: &str, value: &str) -> Result<(), String> {
         "slow_seconds" => c.slow_seconds = num(value, 3600)? as u32,
         "blocked_words" => c.blocked_words = clean_line(value, 2000),
         "udp_voice" => c.udp_voice = yn(value)?,
+        "drop_mb" => c.drop_mb = num(value, 100_000)?,
+        "backup_keep" => c.backup_keep = num(value, 365)? as u32,
         _ => return Err("That setting cannot be changed from here.".into()),
     }
     Ok(())
@@ -2468,6 +2556,7 @@ async fn transfer<S: Stream>(mut tls: S, st: Arc<State>, first: Msg) -> Res<()> 
             let _ = tls.shutdown().await;
         }
         XferKind::Upload { final_path } => {
+            let is_drop = final_path.parent() == Some(st.dir.join("drops").as_path());
             // Two uploads writing the same partial file would corrupt it.
             if !st.inner.lock().unwrap().uploading.insert(x.path.clone()) {
                 send_now(&mut tls, error(first.txn, ERR_EXISTS, "That file is already being uploaded.")).await?;
@@ -2482,7 +2571,7 @@ async fn transfer<S: Stream>(mut tls: S, st: Arc<State>, first: Msg) -> Res<()> 
             let _busy = Busy(st.clone(), x.path.clone());
             // 0644: uploads are never given an execute bit, and nothing on
             // the server ever opens them except to send the bytes back.
-            let mut f = tokio::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o644).open(&x.path).await?;
+            let mut f = tokio::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(if is_drop { 0o600 } else { 0o644 }).open(&x.path).await?;
             f.set_len(x.offset).await?;
             f.seek(io::SeekFrom::Start(x.offset)).await?;
             send_now(&mut tls, ok).await?;
@@ -2491,6 +2580,10 @@ async fn transfer<S: Stream>(mut tls: S, st: Arc<State>, first: Msg) -> Res<()> 
             while left > 0 {
                 let want = left.min(pace.chunk(buf.len()) as u64) as usize;
                 let n = timeout(stall, tls.read(&mut buf[..want])).await??;
+                if n == 0 && is_drop {
+                    let _ = tokio::fs::remove_file(&x.path).await; // sent again from the start
+                    return Err("a file for one person was interrupted".into());
+                }
                 if n == 0 {
                     f.flush().await?;
                     return Err("upload interrupted; the partial file was kept for resume".into());
@@ -2506,6 +2599,11 @@ async fn transfer<S: Stream>(mut tls: S, st: Arc<State>, first: Msg) -> Res<()> 
                 error(0, ERR_EXISTS, "A file with that name appeared during the upload.")
             } else {
                 tokio::fs::rename(&x.path, &final_path).await?;
+                if is_drop {
+                    send_now(&mut tls, Msg::new(T_XFER | T_OK, 1)).await?;
+                    let _ = tls.shutdown().await;
+                    return Ok(());
+                }
                 let mut g = st.inner.lock().unwrap();
                 *g.usage.entry(x.who.clone()).or_insert(0) += x.size;
                 st.save_json("usage.json", &g.usage);
@@ -2623,7 +2721,7 @@ fn user_command(dir: &Path, args: &[String]) -> Res<()> {
                 }
             }
             let pw = read_password(&format!("Password for {n}: "))?;
-            accounts.insert(n.clone(), Account { hash: hash_password(&pw), perms, pending: false, about: String::new(), keys: Vec::new() });
+            accounts.insert(n.clone(), Account { hash: hash_password(&pw), perms, pending: false, about: String::new(), keys: Vec::new(), pubkey: String::new() });
             println!("added {n}");
         }
         (Some("passwd"), Some(n)) => {
@@ -2677,7 +2775,7 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
     if accounts.is_empty() {
         println!("kodiakd: no accounts yet. Create one with: kodiakd user add NAME --admin");
     }
-    let inner = Inner {
+    let mut inner = Inner {
         next_msg: now() * 1000, // carries on above every number given out before
         next_post: news.iter().map(|p| p.id).max().unwrap_or(0),
         news,
@@ -2688,8 +2786,10 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
         usage: load_json(&dir.join("usage.json")),
         comments: load_json(&dir.join("comments.json")),
         assets: load_assets(&dir),
+        invites: load_json(&dir.join("invites.json")),
         ..Default::default()
     };
+    more::load_rooms(&dir, &mut inner);
     let udp = match tokio::net::UdpSocket::bind((cfg.bind.as_str(), cfg.port)).await {
         Ok(s) => Some(s),
         Err(e) => {
@@ -2748,6 +2848,57 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
         });
     }
 
+    {
+        // the drawing game moves on by the second; permanent rooms are
+        // written out by this one task, so an older copy never wins
+        let st = st.clone();
+        tokio::spawn(async move {
+            let mut saved = Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let rooms = {
+                    let mut g = st.inner.lock().unwrap();
+                    more::tick(&mut g);
+                    let due = g.rooms_now || (g.rooms_dirty && saved.elapsed() > Duration::from_secs(60));
+                    if due {
+                        g.rooms_now = false;
+                        g.rooms_dirty = false;
+                        saved = Instant::now();
+                    }
+                    due.then(|| more::kept_rooms(&g))
+                };
+                if let Some(rooms) = rooms {
+                    let st = st.clone();
+                    let _ = tokio::task::spawn_blocking(move || st.save_json("rooms.json", &rooms)).await;
+                }
+            }
+        });
+    }
+
+    {
+        // the daily backup, and files nobody came for
+        let st = st.clone();
+        tokio::spawn(async move {
+            loop {
+                let st2 = st.clone();
+                let made = tokio::task::spawn_blocking(move || {
+                    more::sweep_drops(&st2);
+                    more::nightly(&st2.dir, st2.cfg().backup_keep).map_err(|e| e.to_string())
+                }).await.unwrap_or(Ok(None));
+                let text = match made {
+                    Ok(None) => None,
+                    Ok(Some(name)) => Some(format!("made the daily backup, {name}")),
+                    Err(e) => Some(format!("could not make the daily backup: {e}")),
+                };
+                if let Some(text) = text {
+                    println!("kodiakd: {text}");
+                    st.log(&mut st.inner.lock().unwrap(), text);
+                }
+                tokio::time::sleep(Duration::from_secs(900)).await;
+            }
+        });
+    }
+
     for entry in cfg.trackers.clone() {
         let st = st.clone();
         tokio::spawn(async move {
@@ -2777,6 +2928,7 @@ async fn run(dir: PathBuf, cfg: Config) -> Res<()> {
                 println!("kodiakd: shutting down");
                 let g = st.inner.lock().unwrap();
                 st.save_history(&g);
+                st.save_json("rooms.json", &more::kept_rooms(&g));
                 return Ok(());
             }
             acc = listener.accept() => {
@@ -3015,6 +3167,10 @@ fn main() {
             println!("kodiakd: {n} default sounds put back (restart the server to use them)");
             Ok(())
         }
+        Some("invite") => {
+            init(&dir)?;
+            more::invite_command(&dir, &args[1..])
+        }
         Some("backup") => backup::save(&dir, &args[1..]),
         Some("restore") => backup::restore(&dir, &args[1..]),
         Some("fingerprint") => {
@@ -3023,7 +3179,7 @@ fn main() {
             Ok(())
         }
         _ => {
-            println!("kodiakd {} - Kodiak server\n\nusage: kodiakd [--data DIR] [run | tracker | init | fingerprint | sounds | backup | restore | user ...]\n\n  run          start the server (default)\n  tracker      run a server directory instead (port 10701)\n  init         create the data folder and certificate\n  fingerprint  print the certificate fingerprint clients will see\n  sounds       put back any of the built-in sounds that were removed\n  backup FILE [--with-files]  save everything but the shared files (or those too) to a .tar.gz\n  restore FILE                put a backup back; what was there is kept beside it\n  user list | add NAME [--admin] [--perms N] | passwd NAME | perms NAME N | del NAME\n\nData folder: --data DIR, or $KODIAK_DATA, or ~/.kodiakd", env!("CARGO_PKG_VERSION"));
+            println!("kodiakd {} - Kodiak server\n\nusage: kodiakd [--data DIR] [run | tracker | init | fingerprint | sounds | invite | backup | restore | user ...]\n\n  run          start the server (default)\n  tracker      run a server directory instead (port 10701)\n  init         create the data folder and certificate\n  fingerprint  print the certificate fingerprint clients will see\n  sounds       put back any of the built-in sounds that were removed\n  invite [USES] [DAYS]        a code that lets someone create an account (while the server is stopped)\n  backup FILE [--with-files]  save everything but the shared files (or those too) to a .tar.gz\n  restore FILE                put a backup back; what was there is kept beside it\n  user list | add NAME [--admin] [--perms N] | passwd NAME | perms NAME N | del NAME\n\nData folder: --data DIR, or $KODIAK_DATA, or ~/.kodiakd", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
     })();

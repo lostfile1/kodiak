@@ -32,7 +32,7 @@ clean:
 	cd server && cargo clean
 	$(MAKE) -C client clean
 	$(MAKE) -C dockapp clean
-	rm -f tests/ktest tests/ktest7 tests/kfuzz tests/kgames
+	rm -f tests/ktest tests/ktest7 tests/ktest8 tests/kfuzz tests/kgames
 	rm -rf packaging/out
 
 .PHONY: all server client dockapp test deb install clean

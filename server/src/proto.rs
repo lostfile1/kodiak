@@ -80,6 +80,13 @@ pub const T_KEY_LIST: u16 = 0xaa;
 pub const T_KEY_ADD: u16 = 0xab;
 pub const T_KEY_DEL: u16 = 0xac;
 pub const T_UDP_OPEN: u16 = 0xad;
+pub const T_MEMBER_KEY: u16 = 0xb0;
+pub const T_INVITE_ADD: u16 = 0xb1;
+pub const T_INVITE_LIST: u16 = 0xb2;
+pub const T_INVITE_DEL: u16 = 0xb3;
+pub const T_DROP_PUT: u16 = 0xb4;
+pub const T_DROP_GET: u16 = 0xb5;
+pub const T_GUESS: u16 = 0xb6;
 pub const T_OK: u16 = 0x8000;
 pub const T_ERROR: u16 = 0xffff;
 
@@ -115,6 +122,7 @@ pub const E_DRAW_CLEAR: u16 = 0x11c;
 pub const E_GAME: u16 = 0x11d;
 pub const E_ROOM_KICKED: u16 = 0x11e;
 pub const E_MUTED: u16 = 0x11f;
+pub const E_GUESS: u16 = 0x120;
 
 // Fields.
 pub const F_TEXT: u16 = 1;
@@ -171,6 +179,8 @@ pub const F_SIGNATURE: u16 = 51;
 pub const F_SEALED: u16 = 52;
 pub const F_STROKE: u16 = 53;
 pub const F_KEY: u16 = 54;
+pub const F_DROP: u16 = 55;
+pub const F_INVITE: u16 = 56;
 
 /// FLAGS after a LINE in chat history: written by the person asking; edited since.
 pub const LF_MINE: u32 = 1;
@@ -183,6 +193,10 @@ pub const BOARD_H: u16 = 400;
 pub const UF_AWAY: u32 = 1;
 /// FLAGS on a voice, typing or picture event: it came privately, not through a room.
 pub const FL_PRIVATE: u32 = 1;
+/// FLAGS on a private message: it waited on the server.
+pub const FL_LATE: u32 = 1;
+/// FLAGS on ROOM_INFO and ROOM_SET: the room stays when everyone has left.
+pub const FL_KEEP: u32 = 1;
 /// FLAGS on a poll: voting has ended.
 pub const FL_CLOSED: u32 = 1;
 /// FLAGS in the login reply: the server has a welcome text; it must be agreed to.

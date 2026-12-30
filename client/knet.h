@@ -19,6 +19,8 @@
 #define FL_WELCOME 1                 /* FLAGS in the login reply: there is a welcome text... */
 #define FL_MUST_AGREE 2              /* ...and it must be accepted first */
 #define LF_MINE 1                    /* FLAGS after a LINE in history: we wrote it... */
+#define FL_LATE 1                    /* FLAGS on a private message: it waited on the server */
+#define FL_KEEP 1                    /* FLAGS on ROOM_INFO, ROOM_SET: the room stays when empty */
 #define LF_EDITED 2                  /* ...and it was changed afterwards */
 #define BOARD_W 640                  /* the whiteboard; a stroke is u8 colour, u8 width, u16 x, u16 y ... */
 #define BOARD_H 400
@@ -41,6 +43,7 @@ enum {
     T_CHAT_EDIT = 0xa0, T_CHAT_DELETE = 0xa1, T_MUTE = 0xa2, T_ROOM_SET = 0xa3, T_ROOM_KICK = 0xa4, T_ROOM_OWNER = 0xa5,
     T_DRAW = 0xa6, T_DRAW_GET = 0xa7, T_DRAW_CLEAR = 0xa8, T_GAME = 0xa9,
     T_KEY_LIST = 0xaa, T_KEY_ADD = 0xab, T_KEY_DEL = 0xac, T_UDP_OPEN = 0xad,
+    T_MEMBER_KEY = 0xb0, T_INVITE_ADD = 0xb1, T_INVITE_LIST = 0xb2, T_INVITE_DEL = 0xb3, T_DROP_PUT = 0xb4, T_DROP_GET = 0xb5, T_GUESS = 0xb6,
     T_FILE_LIST = 0x20, T_FILE_DOWNLOAD = 0x21, T_FILE_UPLOAD = 0x22,
     T_FILE_MKDIR = 0x23, T_FILE_DELETE = 0x24, T_FILE_SEARCH = 0x25, T_FILE_COMMENT = 0x26, T_FILE_INFO = 0x27,
     T_NEWS_LIST = 0x30, T_NEWS_GET = 0x31, T_NEWS_POST = 0x32, T_NEWS_DELETE = 0x33,
@@ -57,7 +60,7 @@ enum {
     E_ASSET_CHANGE = 0x111, E_MUSIC = 0x112, E_MUSIC_INFO = 0x113,
     E_TYPING = 0x114, E_POLL = 0x115, E_PICTURE = 0x116,
     E_CHAT_EDIT = 0x117, E_CHAT_DELETE = 0x118, E_PERMS = 0x119, E_ROOM_INFO = 0x11a, E_DRAW = 0x11b,
-    E_DRAW_CLEAR = 0x11c, E_GAME = 0x11d, E_ROOM_KICKED = 0x11e, E_MUTED = 0x11f
+    E_DRAW_CLEAR = 0x11c, E_GAME = 0x11d, E_ROOM_KICKED = 0x11e, E_MUTED = 0x11f, E_GUESS = 0x120
 };
 
 enum {
@@ -68,7 +71,7 @@ enum {
     F_ROOM_ID, F_ROOM, F_NAME, F_PORT, F_COUNT, F_HOST, F_SERVER, F_ACCOUNT, F_AVATAR,
     F_NEW_PASSWORD, F_AUDIO, F_LINE, F_BAN, F_KIND, F_DATA, F_ASSET,
     F_FLAGS, F_OPTION, F_SETTING, F_STATUS,
-    F_MSG_ID, F_REPLY_TO, F_QUOTE, F_PUBKEY, F_SIGN_KEY, F_SIGNATURE, F_SEALED, F_STROKE, F_KEY
+    F_MSG_ID, F_REPLY_TO, F_QUOTE, F_PUBKEY, F_SIGN_KEY, F_SIGNATURE, F_SEALED, F_STROKE, F_KEY, F_DROP, F_INVITE
 };
 
 enum {
@@ -112,6 +115,8 @@ void fp_text(const uint8_t fp[32], char out[96]);
 void conn_set_nonblocking(Conn *c);
 int conn_send(Conn *c, Buf *b);                        /* 0 on success */
 int conn_read_frame(Conn *c, Buf *store, Msg *out);    /* blocking; 0 on success */
+int conn_write(Conn *c, const void *d, size_t n);      /* raw bytes on a transfer connection; 0 on success */
+int conn_read(Conn *c, void *d, int n);                /* bytes read, 0 or less at the end */
 /* Read whatever has arrived and hand over each complete frame. -1 when the connection is gone. */
 int conn_pump(Conn *c, void (*cb)(const Msg *m, void *ud), void *ud);
 
@@ -125,6 +130,8 @@ typedef struct Xfer {
     char name[256];
     char remote_dir[1024];
     char remote[1300];       /* full remote path, for queued downloads */
+    int sealed;              /* for one person: encrypted here, with this key */
+    uint8_t key[32], drop[16];
     int asked;               /* a ticket has been requested from the server */
     uint64_t size, offset;
     volatile uint64_t done;
@@ -135,5 +142,10 @@ typedef struct Xfer {
     uint64_t last_done;      /* for the UI's speed estimate */
     double speed;
 } Xfer;
+/* A sealed file is a row of 64 KiB pieces, each with 16 bytes of its own to
+ * show that nobody touched it, moved it or cut the end off. */
+enum { PIECE = 65536, PIECE_TAG = 16 };
+uint64_t sealed_size(uint64_t plain);
+int piece_crypt(int seal, const uint8_t key[32], uint64_t n, int last, const uint8_t *in, int len, uint8_t *out);   /* bytes written, -1 if it was altered */
 void xfer_start(Xfer *x);
 #endif

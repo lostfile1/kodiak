@@ -3,7 +3,7 @@ use super::*;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 
 /// Everything a server is made of, apart from the shared files.
-const FILES: &[&str] = &["config.toml", "cert.der", "key.der", "accounts.json", "news.json", "history.json", "mail.json", "bans.json", "usage.json", "comments.json", "server.log"];
+const FILES: &[&str] = &["config.toml", "cert.der", "key.der", "accounts.json", "news.json", "history.json", "mail.json", "bans.json", "usage.json", "comments.json", "rooms.json", "invites.json", "server.log"];
 const FOLDERS: &[&str] = &["emoji", "sounds"];
 
 pub fn save(dir: &Path, args: &[String]) -> Res<()> {
@@ -12,9 +12,17 @@ pub fn save(dir: &Path, args: &[String]) -> Res<()> {
     if !dir.join("config.toml").exists() {
         return Err(format!("there is no server in {}", dir.display()).into());
     }
+    let n = write(dir, Path::new(out), with_files)?;
+    println!("kodiakd: saved {n} files to {out}{}", if with_files { "" } else { " (without the shared files; add --with-files for those)" });
+    println!("kodiakd: keep it private: it contains the server's key and everyone's password hashes");
+    Ok(())
+}
+
+/// Writes the archive and says how many files went into it.
+pub fn write(dir: &Path, out: &Path, with_files: bool) -> Res<u32> {
     // It holds the server's private key and everyone's password hashes, so
     // only the owner may read it, and an existing file is never replaced.
-    let f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(out).map_err(|e| format!("{out}: {e}"))?;
+    let f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut tar = tar::Builder::new(GzEncoder::new(f, Compression::default()));
     tar.follow_symlinks(false);
     let mut n = 0;
@@ -30,9 +38,7 @@ pub fn save(dir: &Path, args: &[String]) -> Res<()> {
         n += add_folder(&mut tar, &dir.join(name), &format!("kodiak/{name}"), 0)?;
     }
     tar.into_inner()?.finish()?.sync_all()?;
-    println!("kodiakd: saved {n} files to {out}{}", if with_files { "" } else { " (without the shared files; add --with-files for those)" });
-    println!("kodiakd: keep it private: it contains the server's key and everyone's password hashes");
-    Ok(())
+    Ok(n)
 }
 
 fn add_folder<W: Write>(tar: &mut tar::Builder<W>, dir: &Path, name: &str, depth: u32) -> Res<u32> {

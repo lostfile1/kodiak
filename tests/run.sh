@@ -7,6 +7,7 @@ KODIAKD=server/target/release/kodiakd
 [ -x "$KODIAKD" ] || { echo "build the server first: make server"; exit 1; }
 cc -O2 -Wall tests/ktest.c client/knet.c -o tests/ktest -lssl -lcrypto -lpthread
 cc -O2 -Wall tests/ktest7.c client/knet.c client/crypt.c client/uvoice.c -o tests/ktest7 -lssl -lcrypto -lpthread
+cc -O2 -Wall tests/ktest8.c client/knet.c -o tests/ktest8 -lssl -lcrypto -lpthread
 cc -O2 -Wall tests/kgames.c client/games.c -o tests/kgames
 cc -O2 -Wall tests/kfuzz.c client/knet.c -o tests/kfuzz -lssl -lcrypto -lpthread
 
@@ -65,9 +66,11 @@ KTEST_FULL=1 KTEST_PASSWORD="$PW" ./tests/ktest 127.0.0.1 10790 10791 >"$SCRATCH
 grep -E "^FAIL|PASSED|FAILED" "$SCRATCH/ktest.out" || true
 KTEST_PASSWORD="$PW" ./tests/ktest7 127.0.0.1 10790 >"$SCRATCH/ktest7.out" || STATUS=1
 grep -E "^FAIL|PASSED|FAILED|partner" "$SCRATCH/ktest7.out" || true
+KTEST_PASSWORD="$PW" ./tests/ktest8 127.0.0.1 10790 >"$SCRATCH/ktest8.out" || STATUS=1
+grep -E "^FAIL|PASSED|FAILED" "$SCRATCH/ktest8.out" || true
 ./tests/kgames >"$SCRATCH/kgames.out" || STATUS=1
 grep -E "^FAIL|PASSED|FAILED" "$SCRATCH/kgames.out" || true
-echo "      ($(cat "$SCRATCH/ktest.out" "$SCRATCH/ktest7.out" "$SCRATCH/kgames.out" | grep -c '^ok') checks passed)"
+echo "      ($(cat "$SCRATCH/ktest.out" "$SCRATCH/ktest7.out" "$SCRATCH/ktest8.out" "$SCRATCH/kgames.out" | grep -c '^ok') checks passed)"
 KTEST_PASSWORD="$PW" ./tests/kfuzz 127.0.0.1 10790 "${FUZZ_ROUNDS:-15000}" || STATUS=1
 
 # the browser client's page, and who may open its connection
@@ -93,13 +96,21 @@ else
     STATUS=1
 fi
 
+# what has to survive a restart
+kill "$SRV"; wait "$SRV" 2>/dev/null || true
+"$KODIAKD" --data "$SCRATCH/srv" run >>"$SCRATCH/srv.log" 2>&1 &
+SRV=$!
+sleep 2
+KTEST_PASSWORD="$PW" ./tests/ktest8 127.0.0.1 10790 again || STATUS=1
+[ "$(find "$SCRATCH/srv/backups" -name 'kodiak-*.tar.gz' -perm 600 | wc -l)" = 1 ]; check $? "one daily backup, although it was started twice"
+
 # backup and restore: everything comes back, and a damaged file changes nothing
 kill "$SRV"; wait "$SRV" 2>/dev/null || true; SRV=""
 "$KODIAKD" --data "$SCRATCH/srv" backup "$SCRATCH/b.tar.gz" --with-files >/dev/null && [ "$(stat -c %a "$SCRATCH/b.tar.gz")" = 600 ]
 check $? "backup, readable only by its owner"
-"$KODIAKD" --data "$SCRATCH/two" restore "$SCRATCH/b.tar.gz" >/dev/null && diff -r "$SCRATCH/srv" "$SCRATCH/two" >/dev/null
+"$KODIAKD" --data "$SCRATCH/two" restore "$SCRATCH/b.tar.gz" >/dev/null && diff -r -x backups -x drops "$SCRATCH/srv" "$SCRATCH/two" >/dev/null
 check $? "restored into an empty place it is the same server"
 head -c 3000 "$SCRATCH/b.tar.gz" > "$SCRATCH/bad.tar.gz"
-if "$KODIAKD" --data "$SCRATCH/two" restore "$SCRATCH/bad.tar.gz" >/dev/null 2>&1; then false; else diff -r "$SCRATCH/srv" "$SCRATCH/two" >/dev/null; fi
+if "$KODIAKD" --data "$SCRATCH/two" restore "$SCRATCH/bad.tar.gz" >/dev/null 2>&1; then false; else diff -r -x backups -x drops "$SCRATCH/srv" "$SCRATCH/two" >/dev/null; fi
 check $? "a damaged backup is refused and changes nothing"
 exit $STATUS
